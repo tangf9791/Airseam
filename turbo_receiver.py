@@ -347,8 +347,9 @@ def run_turbo_worker(argv: list[str] | None = None) -> int:
                     gst.gst_object_unref(p)
             return None, None, None, [], dec_name, "missing required pipeline element or pad"
 
-        if args.hwnd > 0:
-            gstvideo.gst_video_overlay_set_window_handle(sink, ctypes.c_void_p(int(args.hwnd)))
+        # Let d3d11videosink/d3d12videosink own its native Win32 SwapChain HWND
+        # (cross-process SetWindowLongPtrW subclassing fails in gstd3d11window_win32.cpp).
+        # The parent Airseam window embeds the created GSTD3D11/GstD3D12Hwnd via SetParent.
 
         local_cbs: list[_PAD_PROBE_CB] = []
 

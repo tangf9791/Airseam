@@ -29,12 +29,13 @@ if "--turbo-worker" in sys.argv:
 from PyQt6.QtCore import QProcess, QProcessEnvironment, Qt, QThread, QTimer, pyqtSignal
 from PyQt6.QtGui import QGuiApplication, QIcon, QPixmap
 from PyQt6.QtWidgets import (
-    QApplication, QCheckBox, QDialog, QFrame, QHBoxLayout, QLabel, QMenu,
-    QPushButton, QSystemTrayIcon, QVBoxLayout, QWidget,
+    QApplication, QButtonGroup, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
+    QFormLayout, QFrame, QHBoxLayout, QLabel, QMenu, QPushButton, QRadioButton,
+    QSystemTrayIcon, QVBoxLayout, QWidget,
 )
 
 from airseam_link import AirseamLinkServer
-from config import APP_NAME, Settings, load_settings, save_settings, set_autostart
+from config import APP_NAME, Settings, load_settings, localized_options, save_settings, set_autostart
 from i18n import set_language, tr
 from lanshare import LanShare
 from link_protocol import TOGGLE_KEY_VK, is_concealed_clipboard_formats
@@ -161,6 +162,143 @@ class _FuncWorker(QThread):
         except Exception as exc:  # noqa: BLE001
             res = exc
         self.done.emit(res)
+
+
+# ================= Turbo 极速投屏启动选择弹窗 =================
+class TurboLaunchDialog(QDialog):
+    """进入 Turbo 极速投屏前的模式与画质选择窗（扩展新屏 / 镜像主屏）。"""
+
+    def __init__(self, settings: Settings, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle(tr("Airseam Turbo · 选择投屏模式", "Airseam Turbo · Choose Mode"))
+        self.setModal(True)
+        self.setMinimumWidth(480)
+        self.setStyleSheet(
+            "QDialog { background:#11151d; color:#e2e8f0; }"
+            "QLabel { color:#cbd5e1; }"
+            "QRadioButton { color:#f8fafc; font-size:13.5px; font-weight:600; spacing:8px; }"
+            "QComboBox { background:#1e293b; color:#f1f5f9; border:1px solid #334155;"
+            " border-radius:6px; padding:4px 8px; min-height:22px; }"
+            "QComboBox QAbstractItemView { background:#1e293b; color:#f1f5f9;"
+            " selection-background-color:#3d5afe; }"
+            "QCheckBox { color:#cbd5e1; font-size:12.5px; spacing:6px; }"
+            "QPushButton { background:#273244; color:#e2e8f0; border:1px solid #3b4a63;"
+            " border-radius:7px; padding:7px 16px; font-size:13px; }"
+            "QPushButton:default { background:#3d5afe; color:#fff; border:none; font-weight:600; }"
+            "QPushButton:hover { background:#334155; }"
+            "QPushButton:default:hover { background:#5668ff; }"
+        )
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(22, 18, 22, 18)
+        root.setSpacing(12)
+
+        title = QLabel(tr("⚡ 启动 Airseam Turbo 极速直连", "⚡ Launch Airseam Turbo"))
+        title.setStyleSheet("color:#f8fafc; font-size:16px; font-weight:700;")
+        root.addWidget(title)
+
+        mode_box = QFrame(self)
+        mode_box.setStyleSheet("QFrame { background:#0c0f16; border:1px solid #1e293b; border-radius:10px; }")
+        m_lay = QVBoxLayout(mode_box)
+        m_lay.setContentsMargins(14, 12, 14, 12)
+        m_lay.setSpacing(6)
+
+        self._mode_group = QButtonGroup(self)
+        self.radio_extended = QRadioButton(tr(
+            "🖥️ 扩展新屏幕（推荐 · Mac 虚拟扩展屏）",
+            "🖥️ Extended New Display (Recommended · Virtual Display)",
+        ))
+        ext_desc = QLabel(tr(
+            "在 Mac 旁创建一个独立新屏幕（类似 AirPlay 扩展屏），不镜像 MacBook 主屏。",
+            "Creates a brand-new independent display next to your MacBook (does not mirror main).",
+        ))
+        ext_desc.setWordWrap(True)
+        ext_desc.setStyleSheet("color:#94a3b8; font-size:12px; margin-left:24px; border:none;")
+
+        self.radio_mirror = QRadioButton(tr(
+            "🔁 镜像 Mac 主屏",
+            "🔁 Mirror Mac Main Screen",
+        ))
+        mir_desc = QLabel(tr(
+            "直接同步显示 MacBook 主屏幕内容（适合演示或看主屏）。",
+            "Mirrors your MacBook's primary built-in screen directly.",
+        ))
+        mir_desc.setWordWrap(True)
+        mir_desc.setStyleSheet("color:#94a3b8; font-size:12px; margin-left:24px; border:none;")
+
+        self._mode_group.addButton(self.radio_extended, 1)
+        self._mode_group.addButton(self.radio_mirror, 0)
+        if settings.turbo_virtual_display:
+            self.radio_extended.setChecked(True)
+        else:
+            self.radio_mirror.setChecked(True)
+
+        m_lay.addWidget(self.radio_extended)
+        m_lay.addWidget(ext_desc)
+        m_lay.addSpacing(4)
+        m_lay.addWidget(self.radio_mirror)
+        m_lay.addWidget(mir_desc)
+        root.addWidget(mode_box)
+
+        form = QFormLayout()
+        form.setSpacing(8)
+        self.size_combo = QComboBox()
+        for label, val in localized_options("turbo_size"):
+            self.size_combo.addItem(label, val)
+        self.size_combo.setCurrentIndex(max(0, self.size_combo.findData(settings.turbo_size)))
+
+        self.fps_combo = QComboBox()
+        for label, val in localized_options("turbo_fps"):
+            self.fps_combo.addItem(label, val)
+        self.fps_combo.setCurrentIndex(max(0, self.fps_combo.findData(settings.turbo_fps)))
+
+        self.bitrate_combo = QComboBox()
+        for label, val in localized_options("turbo_bitrate_mbps"):
+            self.bitrate_combo.addItem(label, val)
+        self.bitrate_combo.setCurrentIndex(max(0, self.bitrate_combo.findData(settings.turbo_bitrate_mbps)))
+
+        self.codec_combo = QComboBox()
+        for label, val in localized_options("turbo_codec"):
+            self.codec_combo.addItem(label, val)
+        self.codec_combo.setCurrentIndex(max(0, self.codec_combo.findData(settings.turbo_codec)))
+
+        form.addRow(tr("分辨率：", "Resolution:"), self.size_combo)
+        form.addRow(tr("帧率：", "FPS:"), self.fps_combo)
+        form.addRow(tr("码率：", "Bitrate:"), self.bitrate_combo)
+        form.addRow(tr("编码：", "Codec:"), self.codec_combo)
+        root.addLayout(form)
+
+        note = QLabel(tr(
+            "说明：macOS 要求 ScreenCaptureKit 具备「录屏权限」才能读取虚拟扩展屏的像素；"
+            "选择「扩展新屏幕」时并不会镜像 MacBook 主屏。",
+            "Note: macOS requires Screen Recording permission for ScreenCaptureKit to read "
+            "pixels from the virtual display; Extended mode does not mirror your main screen.",
+        ))
+        note.setWordWrap(True)
+        note.setStyleSheet("color:#7dd3fc; font-size:11.5px; line-height:1.4;")
+        root.addWidget(note)
+
+        self.remember_check = QCheckBox(tr("记住本次配置", "Remember these settings"))
+        self.remember_check.setChecked(True)
+        root.addWidget(self.remember_check)
+
+        btns = QDialogButtonBox()
+        start_btn = btns.addButton(tr("⚡ 立即进入极速投屏", "⚡ Start Turbo Stream"), QDialogButtonBox.ButtonRole.AcceptRole)
+        start_btn.setDefault(True)
+        btns.addButton(tr("取消", "Cancel"), QDialogButtonBox.ButtonRole.RejectRole)
+        btns.accepted.connect(self.accept)
+        btns.rejected.connect(self.reject)
+        root.addWidget(btns)
+
+    def result_choice(self) -> dict:
+        return {
+            "use_virtual": self.radio_extended.isChecked(),
+            "size": str(self.size_combo.currentData() or "2560x1440"),
+            "fps": int(self.fps_combo.currentData() or 60),
+            "bitrate": int(self.bitrate_combo.currentData() or 20),
+            "codec": str(self.codec_combo.currentData() or "hevc"),
+            "remember": self.remember_check.isChecked(),
+        }
 
 
 # ================= 快速选择窗口 =================
@@ -317,6 +455,7 @@ class ReceiverWindow(QWidget):
         self._stream_size: tuple[int, int] | None = None
         self._stream_source: str = ""
         self._turbo_proc: QProcess | None = None
+        self._turbo_hwnd: int = 0
         self._turbo_active: bool = False
         self._turbo_port: int = 0
         self._turbo_decoder: str = ""
@@ -389,12 +528,6 @@ class ReceiverWindow(QWidget):
             "QPushButton#ghostBtn:hover { background:#232d42; border-color:#3d4d6b; }"
         )
         self.setWindowIcon(self._load_app_icon())
-
-        self._turbo_surface = QWidget(self)
-        self._turbo_surface.setAttribute(Qt.WidgetAttribute.WA_NativeWindow, True)
-        self._turbo_surface.setAttribute(Qt.WidgetAttribute.WA_DontCreateNativeAncestors, True)
-        self._turbo_surface.setStyleSheet("background-color: #000000;")
-        self._turbo_surface.hide()
 
         self._idle_panel = QFrame(self)
         self._idle_panel.setObjectName("idleCard")
@@ -520,6 +653,10 @@ class ReceiverWindow(QWidget):
         self._embed_timer = QTimer(self)
         self._embed_timer.setInterval(500)
         self._embed_timer.timeout.connect(self._try_embed)
+
+        self._turbo_embed_timer = QTimer(self)
+        self._turbo_embed_timer.setInterval(50)
+        self._turbo_embed_timer.timeout.connect(self._try_embed_turbo)
 
         self._settings_timer = QTimer(self)
         self._settings_timer.setInterval(200)
@@ -1248,12 +1385,55 @@ class ReceiverWindow(QWidget):
                 return p
         return base
 
+    def _active_video_pid(self) -> int:
+        if self._turbo_proc is not None and self._turbo_proc.state() != QProcess.ProcessState.NotRunning:
+            if self._stream_source == "turbo" or self._turbo_hwnd:
+                return int(self._turbo_proc.processId())
+        return self._uxplay_pid()
+
+    def _try_embed_turbo(self) -> None:
+        proc = self._turbo_proc
+        if proc is None or proc.state() == QProcess.ProcessState.NotRunning:
+            self._turbo_embed_timer.stop()
+            return
+        if self._turbo_hwnd and user32.IsWindow(self._turbo_hwnd):
+            self._turbo_embed_timer.stop()
+            return
+        pid = int(proc.processId())
+        if not pid:
+            return
+        hwnds = find_windows_of_pid(pid)
+        target = None
+        for h in hwnds:
+            cls = get_window_class(h)
+            if cls in ("GSTD3D11", "GstD3D12Hwnd", "SDL_app"):
+                target = h
+                break
+        if target is None:
+            for h in hwnds:
+                if get_window_class(h).lower().startswith(("qt", "gdk", "consolewindowclass")):
+                    continue
+                target = h
+                break
+        if not target:
+            return
+        embed_sdl_window(target, int(self.winId()))
+        self._turbo_hwnd = target
+        self._turbo_embed_timer.stop()
+        log(f"turbo video window embedded: hwnd={target:#x} class={get_window_class(target)} stream={self._stream_size}")
+        self._idle_panel.hide()
+        self._icon_label.hide()
+        self._status.hide()
+        self._lan_label.hide()
+        self._lan_btn.hide()
+        self._apply_video_layout()
+
     def _turbo_target_size(self) -> tuple[int, int]:
-        raw = (self._settings.video_size or "auto").strip().lower()
+        raw = (self._settings.turbo_size or self._settings.video_size or "2560x1440").strip().lower()
         if "x" in raw:
             try:
                 w_s, h_s = raw.split("x", 1)
-                return max(640, int(w_s)), max(480, int(h_s))
+                return max(640, (int(w_s) // 2) * 2), max(480, (int(h_s) // 2) * 2)
             except ValueError:
                 pass
         scr = self._target_screen()
@@ -1270,10 +1450,60 @@ class ReceiverWindow(QWidget):
     def _toggle_turbo_stream(self) -> None:
         if self._turbo_active or self._turbo_proc is not None:
             self._stop_turbo_stream(notify_mac=True)
-        else:
-            self._start_turbo_stream()
+            return
+        if not self._link.is_connected:
+            self._show_overlay_toast(
+                tr("Mac 伴侣未连接，无法启动极速投屏", "Mac Companion disconnected — cannot start Turbo"),
+                4.0,
+            )
+            return
+        if not self._link.peer_turbo_supported:
+            self._show_overlay_toast(
+                tr(
+                    "当前 Mac 伴侣版本不支持 Turbo · 请升级至 v4.0.0 .dmg 或重新运行 companion.sh",
+                    "Mac Companion v3.x does not support Turbo · Update to v4.0.0",
+                ),
+                6.0,
+            )
+            return
+        if self._dialog_open:
+            return
+        self._set_mac_capture(False, "turbo picker")
+        self._dialog_open = True
+        self._sync_mouse_hook()
+        choice: dict | None = None
+        try:
+            dlg = TurboLaunchDialog(self._settings, self)
+            if dlg.exec():
+                choice = dlg.result_choice()
+        finally:
+            self._dialog_open = False
+            self._sync_mouse_hook()
+        if not choice:
+            return
+        if choice["remember"]:
+            self._settings.turbo_virtual_display = bool(choice["use_virtual"])
+            self._settings.turbo_size = str(choice["size"])
+            self._settings.turbo_fps = int(choice["fps"])
+            self._settings.turbo_bitrate_mbps = int(choice["bitrate"])
+            self._settings.turbo_codec = str(choice["codec"])
+            save_settings(self._settings)
+        self._start_turbo_stream(
+            use_virtual_display=bool(choice["use_virtual"]),
+            size_override=str(choice["size"]),
+            fps_override=int(choice["fps"]),
+            bitrate_override=int(choice["bitrate"]),
+            codec_override=str(choice["codec"]),
+        )
 
-    def _start_turbo_stream(self, use_virtual_display: bool | None = None) -> None:
+    def _start_turbo_stream(
+        self,
+        use_virtual_display: bool | None = None,
+        size_override: str | None = None,
+        fps_override: int | None = None,
+        bitrate_override: int | None = None,
+        codec_override: str | None = None,
+    ) -> None:
         if self._shutting_down:
             return
         if not self._link.is_connected:
@@ -1295,22 +1525,35 @@ class ReceiverWindow(QWidget):
             self._stop_turbo_stream(notify_mac=False)
 
         port = self._pick_free_turbo_port()
-        self._turbo_port = port
-        self._turbo_pending_virtual = (
+        codec = str(codec_override or self._settings.turbo_codec)
+        fps = int(fps_override or self._settings.turbo_fps or 60)
+        bitrate = int(bitrate_override or self._settings.turbo_bitrate_mbps or 20)
+        if size_override and "x" in size_override.lower():
+            try:
+                ws, hs = size_override.lower().split("x", 1)
+                w, h = max(640, (int(ws) // 2) * 2), max(480, (int(hs) // 2) * 2)
+            except ValueError:
+                w, h = self._turbo_target_size()
+        else:
+            w, h = self._turbo_target_size()
+
+        use_virt = (
             self._settings.turbo_virtual_display
             if use_virtual_display is None
             else bool(use_virtual_display)
         )
+        self._turbo_port = port
+        self._turbo_pending_virtual = use_virt
+        self._turbo_pending_cfg = (codec, w, h, fps, bitrate)
         self._turbo_buf = ""
         self._turbo_active = True
         self._turbo_decoder = ""
+        self._turbo_hwnd = 0
 
-        hwnd = int(self._turbo_surface.winId())
         worker_args = [
             "--turbo-worker",
-            "--hwnd", str(hwnd),
             "--port", str(port),
-            "--codec", self._settings.turbo_codec,
+            "--codec", codec,
             "--sink", self._settings.video_sink,
             "--jitter", str(self._settings.turbo_jitter_ms),
         ]
@@ -1329,19 +1572,30 @@ class ReceiverWindow(QWidget):
         proc.finished.connect(lambda code, st, p=proc: self._on_turbo_worker_finished(code, st, p))
         proc.start()
         self._turbo_proc = proc
+        self._turbo_embed_timer.start()
         self._update_turbo_ui()
-        log(f"turbo: launching worker port={port} codec={self._settings.turbo_codec} jitter={self._settings.turbo_jitter_ms}ms")
-        self._show_overlay_toast(tr("⚡ 正在启动 Turbo 极速投屏…", "⚡ Starting Turbo stream…"), 4.0)
+        mode_zh = f"创建 {w}×{h} 扩展屏" if use_virt else f"镜像主屏 {w}×{h}"
+        mode_en = f"creating {w}×{h} extended display" if use_virt else f"mirroring main screen {w}×{h}"
+        log(f"turbo: launching worker port={port} codec={codec} {w}x{h}@{fps} {bitrate}Mbps virtual={use_virt} jitter={self._settings.turbo_jitter_ms}ms")
+        self._show_overlay_toast(
+            tr(f"⚡ 正在 Mac 上{mode_zh}并建立直连…", f"⚡ Turbo: {mode_en}…"),
+            4.5,
+        )
 
     def _stop_turbo_stream(self, notify_mac: bool = True) -> None:
+        self._turbo_embed_timer.stop()
         proc = self._turbo_proc
         self._turbo_proc = None
+        old_hwnd = self._turbo_hwnd
+        self._turbo_hwnd = 0
         was_active = self._turbo_active
         self._turbo_active = False
         self._turbo_buf = ""
         self._turbo_pending_virtual = None
         if notify_mac and self._link.is_connected and (was_active or proc is not None):
             self._link.send_turbo_stop()
+        if old_hwnd and user32.IsWindow(old_hwnd):
+            user32.PostMessageW(old_hwnd, WM_CLOSE, 0, 0)
         if proc is not None and proc.state() != QProcess.ProcessState.NotRunning:
             try:
                 proc.write(b"stop\n")
@@ -1351,7 +1605,6 @@ class ReceiverWindow(QWidget):
             if not proc.waitForFinished(700):
                 proc.kill()
                 proc.waitForFinished(300)
-        self._turbo_surface.hide()
         if self._stream_source == "turbo":
             self._stream_source = ""
             self._on_client_disconnected()
@@ -1382,16 +1635,22 @@ class ReceiverWindow(QWidget):
             if etype == "ready":
                 self._turbo_decoder = str(evt.get("decoder") or "")
                 log(f"turbo worker ready: port={evt.get('port')} codec={evt.get('codec')} dec={self._turbo_decoder} hw={evt.get('hw')}")
-                w, h = self._turbo_target_size()
-                fps = int(self._settings.fps if self._settings.fps > 30 else 60)
+                cfg = getattr(self, "_turbo_pending_cfg", None)
+                if cfg:
+                    codec, w, h, fps, bitrate = cfg
+                else:
+                    w, h = self._turbo_target_size()
+                    codec = str(evt.get("codec") or self._settings.turbo_codec)
+                    fps = int(self._settings.turbo_fps or 60)
+                    bitrate = int(self._settings.turbo_bitrate_mbps or 20)
                 use_virt = bool(self._turbo_pending_virtual)
                 self._link.send_turbo_start(
                     udp_port=self._turbo_port,
-                    codec=str(evt.get("codec") or self._settings.turbo_codec),
+                    codec=codec,
                     width=w,
                     height=h,
                     fps=fps,
-                    bitrate_mbps=int(self._settings.turbo_bitrate_mbps),
+                    bitrate_mbps=bitrate,
                     use_virtual_display=use_virt,
                 )
             elif etype == "first_frame":
@@ -1409,8 +1668,9 @@ class ReceiverWindow(QWidget):
                 self._status.hide()
                 self._lan_label.hide()
                 self._lan_btn.hide()
-                self._turbo_surface.show()
-                self._turbo_surface.raise_()
+                self._try_embed_turbo()
+                if not self._turbo_hwnd:
+                    self._turbo_embed_timer.start()
                 self._apply_video_layout()
                 self._sync_mouse_hook()
                 self._update_overlay()
@@ -1939,12 +2199,13 @@ class ReceiverWindow(QWidget):
         return 0, 0, cw, ch
 
     def _apply_video_layout(self) -> None:
-        if self._stream_source == "turbo" and self._turbo_surface.isVisible():
+        if self._stream_source == "turbo" and self._turbo_hwnd:
             rect = wintypes.RECT()
             user32.GetClientRect(int(self.winId()), ctypes.byref(rect))
             x, y, w, h = self._compute_video_rect(
                 rect.right, rect.bottom, self._active_present, self._stream_size)
-            self._turbo_surface.setGeometry(x, y, w, h)
+            user32.SetWindowPos(self._turbo_hwnd, 0, x, y, w, h,
+                                SWP_NOZORDER | SWP_NOACTIVATE)
             if self._turbo_proc and self._turbo_proc.state() != QProcess.ProcessState.NotRunning:
                 try:
                     self._turbo_proc.write(b"expose\n")
@@ -2483,7 +2744,7 @@ class ReceiverWindow(QWidget):
         if not hwnd:
             return
         fg = user32.GetForegroundWindow()
-        ours = is_window_owned_by_us(fg, hwnd, self._uxplay_pid())
+        ours = is_window_owned_by_us(fg, hwnd, self._active_video_pid())
         if not ours and self._mac_input_active:
             if time.monotonic() - self._capture_entered_at >= 0.35:
                 self._set_mac_capture(False, "window unfocused")
@@ -2512,7 +2773,7 @@ class ReceiverWindow(QWidget):
         """全屏 + 前台是本程序时，闲置 2 秒自动隐藏鼠标指针。"""
         self._sync_topmost()
         hwnd = int(self.winId())
-        ours = is_window_owned_by_us(user32.GetForegroundWindow(), hwnd, self._uxplay_pid())
+        ours = is_window_owned_by_us(user32.GetForegroundWindow(), hwnd, self._active_video_pid())
         active = (self._settings.hide_cursor
                   and not self._mac_input_active
                   and self._settings.display_mode == "fullscreen"
@@ -2629,7 +2890,7 @@ def main() -> int:
     app.setApplicationName(APP_NAME)
 
     window = ReceiverWindow(settings, no_uxplay, smoke_seconds, screenshot)
-    ux_pid_fn = window._uxplay_pid
+    ux_pid_fn = window._active_video_pid
     window._hook = GlobalHotkeyHook(
         int(window.winId()),
         dialog_check=lambda: window._dialog_open,

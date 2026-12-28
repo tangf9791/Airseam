@@ -1568,10 +1568,15 @@ def test_airseam_link_turbo_signaling_roundtrip():
 
 def test_turbo_config_validation_and_settings_dialog():
     _qapp()
+    assert config.Settings().turbo_virtual_display is True
+    assert config.Settings().turbo_fps == 60
+    assert config.Settings().turbo_size == "2560x1440"
     s = config.Settings(
         turbo_codec="invalid",
         turbo_bitrate_mbps=999,
         turbo_jitter_ms=777,
+        turbo_fps=144,
+        turbo_size="999x999",
         turbo_port=12,
         turbo_virtual_display=True,
     )
@@ -1579,23 +1584,59 @@ def test_turbo_config_validation_and_settings_dialog():
     assert s.turbo_codec == "hevc"
     assert s.turbo_bitrate_mbps == 20
     assert s.turbo_jitter_ms == 12
+    assert s.turbo_fps == 60
+    assert s.turbo_size == "2560x1440"
     assert s.turbo_port == 24820
     assert s.turbo_virtual_display is True
 
     dlg = SettingsDialog(s, is_streaming=False)
     try:
         dlg.turbo_codec_combo.setCurrentIndex(dlg.turbo_codec_combo.findData("h264"))
+        dlg.turbo_fps_combo.setCurrentIndex(dlg.turbo_fps_combo.findData(120))
         dlg.turbo_bitrate_combo.setCurrentIndex(dlg.turbo_bitrate_combo.findData(30))
         dlg.turbo_jitter_combo.setCurrentIndex(dlg.turbo_jitter_combo.findData(5))
-        dlg.turbo_virtual_check.setChecked(True)
+        dlg.turbo_virtual_check.setChecked(False)
         res = dlg.result_settings()
         assert res.turbo_codec == "h264"
+        assert res.turbo_fps == 120
         assert res.turbo_bitrate_mbps == 30
         assert res.turbo_jitter_ms == 5
-        assert res.turbo_virtual_display is True
+        assert res.turbo_virtual_display is False
+        assert res.turbo_size == "2560x1440"
         assert res.turbo_port == 24820
     finally:
         dlg.close()
+
+
+def test_turbo_launch_dialog_and_native_embed_guards():
+    _qapp()
+    s = config.Settings(turbo_virtual_display=True, turbo_fps=60, turbo_size="2560x1440")
+    dlg = airseam_main.TurboLaunchDialog(s)
+    try:
+        assert dlg.radio_extended.isChecked() is True
+        c1 = dlg.result_choice()
+        assert c1["use_virtual"] is True
+        assert c1["fps"] == 60
+        assert c1["size"] == "2560x1440"
+        assert c1["remember"] is True
+
+        dlg.radio_mirror.setChecked(True)
+        dlg.fps_combo.setCurrentIndex(dlg.fps_combo.findData(120))
+        c2 = dlg.result_choice()
+        assert c2["use_virtual"] is False
+        assert c2["fps"] == 120
+    finally:
+        dlg.close()
+
+    worker_src = (ROOT / "turbo_receiver.py").read_text(encoding="utf-8")
+    assert "gst_video_overlay_set_window_handle(sink" not in worker_src
+
+    swift = runtime_ops.mac_asset_text("AirseamCompanion.swift")
+    assert swift is not None
+    assert "startTurboExtended" in swift
+    assert "startTurboMirror" in swift
+    assert "stopTurboFromMenu" in swift
+    assert "preferVirtualDisplay = true" in swift
 
 
 def test_swift_v400_turbo_streamer_and_ci_frameworks():

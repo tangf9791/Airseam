@@ -116,6 +116,17 @@ TURBO_JITTERS = [
     ("20 ms（较稳）", 20),
     ("30 ms（弱 Wi-Fi）", 30),
 ]
+TURBO_FPS_OPTIONS = [
+    ("60 fps（稳定推荐）", 60),
+    ("120 fps（实验）", 120),
+]
+TURBO_SIZES = [
+    ("1920 × 1080", "1920x1080"),
+    ("1920 × 1200（MacBook 16:10）", "1920x1200"),
+    ("2560 × 1440（推荐）", "2560x1440"),
+    ("3840 × 2160（4K）", "3840x2160"),
+    ("自动（匹配 PC 屏幕）", "auto"),
+]
 
 _OPTIONS_EN: dict[str, list[tuple[str, object]]] = {
     "language": LANGUAGE_OPTIONS,
@@ -203,6 +214,17 @@ _OPTIONS_EN: dict[str, list[tuple[str, object]]] = {
         ("20 ms (Balanced)", 20),
         ("30 ms (Weak Wi-Fi)", 30),
     ],
+    "turbo_fps": [
+        ("60 fps (Recommended)", 60),
+        ("120 fps (Experimental)", 120),
+    ],
+    "turbo_size": [
+        ("1920 × 1080", "1920x1080"),
+        ("1920 × 1200 (MacBook 16:10)", "1920x1200"),
+        ("2560 × 1440 (Recommended)", "2560x1440"),
+        ("3840 × 2160 (4K)", "3840x2160"),
+        ("Auto (Match PC Screen)", "auto"),
+    ],
 }
 
 _OPTIONS_ZH: dict[str, list[tuple[str, object]]] = {
@@ -222,6 +244,8 @@ _OPTIONS_ZH: dict[str, list[tuple[str, object]]] = {
     "turbo_codec": TURBO_CODECS,
     "turbo_bitrate_mbps": TURBO_BITRATES,
     "turbo_jitter_ms": TURBO_JITTERS,
+    "turbo_fps": TURBO_FPS_OPTIONS,
+    "turbo_size": TURBO_SIZES,
 }
 
 
@@ -246,6 +270,7 @@ _VALID = {
     "link_keymap_preset": {v for _, v in LINK_KEYMAP_PRESETS},
     "link_toggle_key": {v for _, v in LINK_TOGGLE_KEYS},
     "turbo_codec": {v for _, v in TURBO_CODECS},
+    "turbo_size": {v for _, v in TURBO_SIZES},
 }
 
 
@@ -300,7 +325,9 @@ class Settings:
     turbo_codec: str = "hevc"               # Airseam Turbo 编码：hevc | h264
     turbo_bitrate_mbps: int = 20            # Turbo 目标码率 (Mbps)
     turbo_jitter_ms: int = 12               # GStreamer rtpjitterbuffer 缓冲 (ms)
-    turbo_virtual_display: bool = False     # 是否请求 Mac 创建 CGVirtualDisplay 扩展屏
+    turbo_fps: int = 60                     # Turbo 目标帧率：60 | 120
+    turbo_size: str = "2560x1440"           # Turbo 目标分辨率：auto | 1920x1080 | 1920x1200 | 2560x1440 | 3840x2160
+    turbo_virtual_display: bool = True      # 默认创建 Mac CGVirtualDisplay 扩展新屏幕
     turbo_port: int = 24820                 # Turbo RTP/UDP 接收起始端口
 
     def uxplay_args(self) -> list[str]:
@@ -393,6 +420,9 @@ def _sanitize(s: Settings) -> Settings:
     if (not isinstance(s.turbo_jitter_ms, int) or isinstance(s.turbo_jitter_ms, bool)
             or s.turbo_jitter_ms not in (5, 12, 20, 30)):
         s.turbo_jitter_ms = 12
+    if (not isinstance(s.turbo_fps, int) or isinstance(s.turbo_fps, bool)
+            or s.turbo_fps not in (60, 120)):
+        s.turbo_fps = 60
     s.link_token = (s.link_token or "").strip()
     if not s.link_token:
         s.link_token = str(secrets.randbelow(900000) + 100000)

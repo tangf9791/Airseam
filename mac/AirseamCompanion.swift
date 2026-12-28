@@ -32,11 +32,12 @@ final class AirseamCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
     private var displayMenu: NSMenu!
     private var accessMenuItem: NSMenuItem!
     private var screenPermMenuItem: NSMenuItem!
-    private var turboMenuItem: NSMenuItem!
-    private var turboVirtualDisplayMenuItem: NSMenuItem!
+    private var turboExtendedMenuItem: NSMenuItem!
+    private var turboMirrorMenuItem: NSMenuItem!
+    private var turboStopMenuItem: NSMenuItem!
     private var loginMenuItem: NSMenuItem!
     private let turboStreamer = TurboStreamer()
-    private var preferVirtualDisplay = false
+    private var preferVirtualDisplay = true
     private var lastReportedScreenTrusted: Bool = CGPreflightScreenCaptureAccess()
 
     private var config = CompanionConfig(host: "127.0.0.1", backupHost: nil, port: 24810, token: "")
@@ -260,18 +261,30 @@ final class AirseamCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
         menu.addItem(displayRoot)
         rebuildDisplayMenu()
 
-        turboMenuItem = NSMenuItem(title: t("⚡ 启动极速投屏 (Turbo)", "⚡ Start Turbo Stream"), action: #selector(toggleTurboStream), keyEquivalent: "t")
-        turboMenuItem.target = self
-        menu.addItem(turboMenuItem)
+        turboExtendedMenuItem = NSMenuItem(
+            title: t("🖥️ 极速扩展屏 (Turbo 扩展)", "🖥️ Turbo Extended Display"),
+            action: #selector(startTurboExtended),
+            keyEquivalent: "t"
+        )
+        turboExtendedMenuItem.target = self
+        menu.addItem(turboExtendedMenuItem)
 
-        turboVirtualDisplayMenuItem = NSMenuItem(
-            title: t("极速投屏使用虚拟扩展屏（实验性）", "Turbo: Virtual Extended Display (Experimental)"),
-            action: #selector(toggleTurboVirtualDisplay),
+        turboMirrorMenuItem = NSMenuItem(
+            title: t("🔁 极速镜像主屏 (Turbo 镜像)", "🔁 Turbo Mirror Main Screen"),
+            action: #selector(startTurboMirror),
             keyEquivalent: ""
         )
-        turboVirtualDisplayMenuItem.target = self
-        turboVirtualDisplayMenuItem.state = preferVirtualDisplay ? .on : .off
-        menu.addItem(turboVirtualDisplayMenuItem)
+        turboMirrorMenuItem.target = self
+        menu.addItem(turboMirrorMenuItem)
+
+        turboStopMenuItem = NSMenuItem(
+            title: t("⏹ 停止极速投屏 (Turbo)", "⏹ Stop Turbo Stream"),
+            action: #selector(stopTurboFromMenu),
+            keyEquivalent: ""
+        )
+        turboStopMenuItem.target = self
+        turboStopMenuItem.isHidden = true
+        menu.addItem(turboStopMenuItem)
 
         menu.addItem(NSMenuItem.separator())
 
@@ -306,11 +319,13 @@ final class AirseamCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
         screenPermMenuItem.title = screenOk
             ? t("录屏权限：已授权 ✓", "Screen Recording: Granted ✓")
             : t("⚠ 录屏权限未授权（极速投屏必需）", "⚠ Screen Recording Required (Turbo)")
-        turboMenuItem.title = turboStreamer.isRunning
-            ? t("⏹ 停止极速投屏 (Turbo)", "⏹ Stop Turbo Stream")
-            : t("⚡ 启动极速投屏 (Turbo)", "⚡ Start Turbo Stream")
-        turboMenuItem.isEnabled = (isConnected && isHandshaked) || turboStreamer.isRunning
-        turboVirtualDisplayMenuItem.state = preferVirtualDisplay ? .on : .off
+        let running = turboStreamer.isRunning
+        let readyForTurbo = isConnected && isHandshaked
+        turboExtendedMenuItem.isHidden = running
+        turboMirrorMenuItem.isHidden = running
+        turboExtendedMenuItem.isEnabled = readyForTurbo
+        turboMirrorMenuItem.isEnabled = readyForTurbo
+        turboStopMenuItem.isHidden = !running
         loginMenuItem.state = isLaunchAtLoginEnabled() ? .on : .off
         updateDetailText()
     }
@@ -611,10 +626,23 @@ final class AirseamCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
         updateStatusUI()
     }
 
-    @objc private func toggleTurboStream() {
+    @objc private func startTurboExtended() {
+        preferVirtualDisplay = true
+        requestTurbo(useVirtualDisplay: true)
+    }
+
+    @objc private func startTurboMirror() {
+        preferVirtualDisplay = false
+        requestTurbo(useVirtualDisplay: false)
+    }
+
+    @objc private func stopTurboFromMenu() {
+        turboStreamer.stop(reason: "mac_menu")
+    }
+
+    private func requestTurbo(useVirtualDisplay: Bool) {
         if turboStreamer.isRunning {
-            turboStreamer.stop(reason: "mac_menu")
-            return
+            turboStreamer.stop(reason: "restart")
         }
         guard isConnected && isHandshaked else {
             return
@@ -623,13 +651,7 @@ final class AirseamCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
             checkScreenRecording()
             return
         }
-        sendJSON(["type": "turbo_request", "useVirtualDisplay": preferVirtualDisplay])
-    }
-
-    @objc private func toggleTurboVirtualDisplay() {
-        preferVirtualDisplay.toggle()
-        turboVirtualDisplayMenuItem.state = preferVirtualDisplay ? .on : .off
-        writeLog("turbo virtual display preference=\(preferVirtualDisplay)")
+        sendJSON(["type": "turbo_request", "useVirtualDisplay": useVirtualDisplay])
     }
 
     private func setupTurboCallbacks() {

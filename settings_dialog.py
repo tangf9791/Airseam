@@ -292,9 +292,15 @@ class SettingsDialog(QDialog):
         idx_tj = self.turbo_jitter_combo.findData(settings.turbo_jitter_ms)
         self.turbo_jitter_combo.setCurrentIndex(idx_tj if idx_tj >= 0 else 1)
 
+        self.turbo_fps_combo = QComboBox()
+        for label, val in localized_options("turbo_fps"):
+            self.turbo_fps_combo.addItem(label, val)
+        idx_tf = self.turbo_fps_combo.findData(settings.turbo_fps)
+        self.turbo_fps_combo.setCurrentIndex(idx_tf if idx_tf >= 0 else 0)
+
         self.turbo_virtual_check = QCheckBox(tr(
-            "极速投屏使用 Mac 虚拟扩展屏（实验性，不占用物理主屏）",
-            "Turbo: use Mac virtual extended display (experimental)"))
+            "默认创建 Mac 虚拟扩展屏（独立新屏幕，不镜像 MacBook 主屏）",
+            "Default to Mac virtual extended display (new screen, does not mirror main)"))
         self.turbo_virtual_check.setChecked(settings.turbo_virtual_display)
 
         self.link_status_label = QLabel(
@@ -343,6 +349,7 @@ class SettingsDialog(QDialog):
         kform.addRow(tr("接管触发方式：", "Capture trigger:"), self.trigger_combo)
         kform.addRow(tr("鼠标灵敏度：", "Pointer speed:"), self.speed_combo)
         kform.addRow(tr("Turbo 编码：", "Turbo codec:"), self.turbo_codec_combo)
+        kform.addRow(tr("Turbo 帧率：", "Turbo FPS:"), self.turbo_fps_combo)
         kform.addRow(tr("Turbo 码率：", "Turbo bitrate:"), self.turbo_bitrate_combo)
         kform.addRow(tr("Turbo 抗抖动缓冲：", "Turbo jitter buffer:"), self.turbo_jitter_combo)
         kform.addRow("", self.turbo_virtual_check)
@@ -574,6 +581,7 @@ class SettingsDialog(QDialog):
         self.turbo_codec_combo.setCurrentIndex(max(0, self.turbo_codec_combo.findData(d.turbo_codec)))
         self.turbo_bitrate_combo.setCurrentIndex(max(0, self.turbo_bitrate_combo.findData(d.turbo_bitrate_mbps)))
         self.turbo_jitter_combo.setCurrentIndex(max(0, self.turbo_jitter_combo.findData(d.turbo_jitter_ms)))
+        self.turbo_fps_combo.setCurrentIndex(max(0, self.turbo_fps_combo.findData(d.turbo_fps)))
         self.turbo_virtual_check.setChecked(d.turbo_virtual_display)
         self.ipv4_check.setChecked(d.force_ipv4)
         self.lan_check.setChecked(d.lan_share)
@@ -626,8 +634,10 @@ class SettingsDialog(QDialog):
         s.link_token = self._settings.link_token
         s.lan_share = self.lan_check.isChecked()
         s.turbo_codec = self.turbo_codec_combo.currentData() or "hevc"
+        s.turbo_fps = int(self.turbo_fps_combo.currentData() or 60)
         s.turbo_bitrate_mbps = int(self.turbo_bitrate_combo.currentData() or 20)
         s.turbo_jitter_ms = int(self.turbo_jitter_combo.currentData() or 12)
         s.turbo_virtual_display = self.turbo_virtual_check.isChecked()
+        s.turbo_size = self._settings.turbo_size
         s.turbo_port = self._settings.turbo_port
         return s
