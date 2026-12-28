@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import ctypes
+import json
 import os
 import shlex
 import sys
@@ -20,6 +21,10 @@ import time
 from ctypes import wintypes
 from datetime import datetime
 from pathlib import Path
+
+if "--turbo-worker" in sys.argv:
+    from turbo_receiver import run_turbo_worker
+    sys.exit(run_turbo_worker(sys.argv[1:]))
 
 from PyQt6.QtCore import QProcess, QProcessEnvironment, Qt, QThread, QTimer, pyqtSignal
 from PyQt6.QtGui import QGuiApplication, QIcon, QPixmap
@@ -41,6 +46,7 @@ from runtime_ops import (
     _parse_firewall_rule_ok,
     _parse_fps_plist,
     bonjour_installed,
+    can_bind_port,
     check_airplay_mdns,
     choose_uxplay_port_base,
     choose_uxplay_ports,
@@ -88,7 +94,7 @@ from win32_hooks import (
 )
 from win32_hooks import set_prevent_sleep as _win32_set_prevent_sleep
 
-APP_VERSION = "3.2.1"
+APP_VERSION = "4.0.0"
 LOG_FILE = Path(tempfile.gettempdir()) / "Airseam.log"
 _MAX_LOG_BYTES = 2 * 1024 * 1024
 
@@ -309,6 +315,14 @@ class ReceiverWindow(QWidget):
         self._connected_at: datetime | None = None
         self._client_type = "other"
         self._stream_size: tuple[int, int] | None = None
+        self._stream_source: str = ""
+        self._turbo_proc: QProcess | None = None
+        self._turbo_active: bool = False
+        self._turbo_port: int = 0
+        self._turbo_decoder: str = ""
+        self._turbo_buf: str = ""
+        self._turbo_pending_virtual: bool | None = None
+        self._last_idr_req: float = 0.0
         self._live_fps: float | None = None
         self._live_rtt_ms: int | None = None
         self._plist_buf: str = ""
@@ -346,6 +360,12 @@ class ReceiverWindow(QWidget):
         self._link.clipboard_received.connect(self._on_remote_clipboard_received)
         self._link.rtt_updated.connect(self._on_link_rtt_updated)
         self._link.ax_trusted_changed.connect(self._on_link_ax_trusted_changed)
+        self._link.screen_trusted_changed.connect(lambda _t: self._update_turbo_ui())
+        self._link.turbo_supported_changed.connect(lambda _s: self._update_turbo_ui())
+        self._link.turbo_requested.connect(self._on_turbo_requested)
+        self._link.turbo_started.connect(self._on_turbo_started)
+        self._link.turbo_stopped.connect(self._on_turbo_stopped)
+        self._link.turbo_error.connect(self._on_turbo_error)
         self._link.mac_airplay_names_changed.connect(self._on_mac_airplay_names_changed)
         self._bonjour_ok = True
         self._mdns_warning = ""
@@ -369,6 +389,12 @@ class ReceiverWindow(QWidget):
             "QPushButton#ghostBtn:hover { background:#232d42; border-color:#3d4d6b; }"
         )
         self.setWindowIcon(self._load_app_icon())
+
+        self._turbo_surface = QWidget(self)
+        self._turbo_surface.setAttribute(Qt.WidgetAttribute.WA_NativeWindow, True)
+        self._turbo_surface.setAttribute(Qt.WidgetAttribute.WA_DontCreateNativeAncestors, True)
+        self._turbo_surface.setStyleSheet("background-color: #000000;")
+        self._turbo_surface.hide()
 
         self._idle_panel = QFrame(self)
         self._idle_panel.setObjectName("idleCard")
@@ -461,10 +487,17 @@ class ReceiverWindow(QWidget):
         self._lan_btn.hide()
         self._lan_btn.clicked.connect(self._copy_lan_link)
 
+        self._turbo_btn = QPushButton(self._idle_panel)
+        self._turbo_btn.setObjectName("primaryBtn")
+        self._turbo_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._turbo_btn.hide()
+        self._turbo_btn.clicked.connect(self._toggle_turbo_stream)
+
         actions.addWidget(self._repair_btn)
         actions.addWidget(self._check_btn)
         actions.addWidget(self._settings_btn)
         actions.addStretch()
+        actions.addWidget(self._turbo_btn)
         actions.addWidget(self._lan_btn)
         card.addLayout(actions)
 
@@ -542,6 +575,11 @@ class ReceiverWindow(QWidget):
         self._repair_btn.setText(tr("刷新广播 / 修复", "Refresh & Repair"))
         self._check_btn.setText(tr("立即体检", "Health Check"))
         self._settings_btn.setText(tr("设置 (F1)", "Settings (F1)"))
+        self._turbo_btn.setText(
+            tr("⏹ 停止极速投屏", "⏹ Stop Turbo")
+            if self._turbo_active
+            else tr("⚡ 极速投屏 (Turbo)", "⚡ Turbo Stream")
+        )
         self._lan_btn.setText(tr("复制伴侣链接 (F3)", "Copy Companion Link (F3)"))
         self._shortcut_hint.setText(tr(
             f"F1 设置 · F2 画面比例 · {self._settings.link_toggle_key} 控 Mac · F5 重启投屏 · ESC / Q 退出",
@@ -740,6 +778,7 @@ class ReceiverWindow(QWidget):
         else:
             overall = "ok"
         self._set_pill_state(overall)
+        self._update_turbo_ui()
 
     def _on_mac_airplay_names_changed(self, names: list) -> None:
         dev_low = self._settings.device_name.lower()
@@ -1173,6 +1212,8 @@ class ReceiverWindow(QWidget):
         if not connected:
             self._link_rtt_ms = None
             self._set_mac_capture(False, "link disconnected")
+            if self._turbo_active or self._turbo_proc is not None:
+                self._stop_turbo_stream(notify_mac=False)
         elif not self._link.peer_ax_trusted:
             self._show_overlay_toast(
                 tr(
@@ -1181,9 +1222,273 @@ class ReceiverWindow(QWidget):
                 ),
                 6.0,
             )
+        self._update_turbo_ui()
         self._refresh_health_ui()
         self._sync_mouse_hook()
         self._update_overlay()
+
+    # ---------- Airseam Turbo (Option A: Direct RTP/UDP) ----------
+    def _update_turbo_ui(self) -> None:
+        can_show = (
+            not self._shutting_down
+            and self._link.is_connected
+            and self._link.peer_turbo_supported
+        )
+        self._turbo_btn.setText(
+            tr("⏹ 停止极速投屏", "⏹ Stop Turbo")
+            if self._turbo_active
+            else tr("⚡ 极速投屏 (Turbo)", "⚡ Turbo Stream")
+        )
+        self._turbo_btn.setVisible(can_show)
+
+    def _pick_free_turbo_port(self) -> int:
+        base = max(1024, int(self._settings.turbo_port or 24820))
+        for p in range(base, min(65535, base + 40)):
+            if can_bind_port(p, "udp"):
+                return p
+        return base
+
+    def _turbo_target_size(self) -> tuple[int, int]:
+        raw = (self._settings.video_size or "auto").strip().lower()
+        if "x" in raw:
+            try:
+                w_s, h_s = raw.split("x", 1)
+                return max(640, int(w_s)), max(480, int(h_s))
+            except ValueError:
+                pass
+        scr = self._target_screen()
+        if scr is not None:
+            g = scr.geometry()
+            w, h = int(g.width()), int(g.height())
+            if w > 2560 or h > 1440:
+                ratio = min(2560.0 / w, 1440.0 / h)
+                w = int(w * ratio)
+                h = int(h * ratio)
+            return max(640, (w // 2) * 2), max(480, (h // 2) * 2)
+        return 2560, 1440
+
+    def _toggle_turbo_stream(self) -> None:
+        if self._turbo_active or self._turbo_proc is not None:
+            self._stop_turbo_stream(notify_mac=True)
+        else:
+            self._start_turbo_stream()
+
+    def _start_turbo_stream(self, use_virtual_display: bool | None = None) -> None:
+        if self._shutting_down:
+            return
+        if not self._link.is_connected:
+            self._show_overlay_toast(
+                tr("Mac 伴侣未连接，无法启动极速投屏", "Mac Companion disconnected — cannot start Turbo"),
+                4.0,
+            )
+            return
+        if not self._link.peer_turbo_supported:
+            self._show_overlay_toast(
+                tr(
+                    "当前 Mac 伴侣版本不支持 Turbo · 请升级至 v4.0.0 .dmg 或重新运行 companion.sh",
+                    "Mac Companion v3.x does not support Turbo · Update to v4.0.0",
+                ),
+                6.0,
+            )
+            return
+        if self._turbo_proc is not None:
+            self._stop_turbo_stream(notify_mac=False)
+
+        port = self._pick_free_turbo_port()
+        self._turbo_port = port
+        self._turbo_pending_virtual = (
+            self._settings.turbo_virtual_display
+            if use_virtual_display is None
+            else bool(use_virtual_display)
+        )
+        self._turbo_buf = ""
+        self._turbo_active = True
+        self._turbo_decoder = ""
+
+        hwnd = int(self._turbo_surface.winId())
+        worker_args = [
+            "--turbo-worker",
+            "--hwnd", str(hwnd),
+            "--port", str(port),
+            "--codec", self._settings.turbo_codec,
+            "--sink", self._settings.video_sink,
+            "--jitter", str(self._settings.turbo_jitter_ms),
+        ]
+        if getattr(sys, "frozen", False):
+            program = sys.executable
+            full_args = worker_args
+        else:
+            program = sys.executable
+            full_args = [str(Path(__file__).resolve())] + worker_args
+
+        proc = QProcess(self)
+        proc.setProgram(program)
+        proc.setArguments(full_args)
+        proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
+        proc.readyReadStandardOutput.connect(lambda p=proc: self._on_turbo_worker_output(p))
+        proc.finished.connect(lambda code, st, p=proc: self._on_turbo_worker_finished(code, st, p))
+        proc.start()
+        self._turbo_proc = proc
+        self._update_turbo_ui()
+        log(f"turbo: launching worker port={port} codec={self._settings.turbo_codec} jitter={self._settings.turbo_jitter_ms}ms")
+        self._show_overlay_toast(tr("⚡ 正在启动 Turbo 极速投屏…", "⚡ Starting Turbo stream…"), 4.0)
+
+    def _stop_turbo_stream(self, notify_mac: bool = True) -> None:
+        proc = self._turbo_proc
+        self._turbo_proc = None
+        was_active = self._turbo_active
+        self._turbo_active = False
+        self._turbo_buf = ""
+        self._turbo_pending_virtual = None
+        if notify_mac and self._link.is_connected and (was_active or proc is not None):
+            self._link.send_turbo_stop()
+        if proc is not None and proc.state() != QProcess.ProcessState.NotRunning:
+            try:
+                proc.write(b"stop\n")
+                proc.waitForBytesWritten(150)
+            except OSError:
+                pass
+            if not proc.waitForFinished(700):
+                proc.kill()
+                proc.waitForFinished(300)
+        self._turbo_surface.hide()
+        if self._stream_source == "turbo":
+            self._stream_source = ""
+            self._on_client_disconnected()
+        self._update_turbo_ui()
+        if was_active:
+            log("turbo: stopped")
+
+    def _on_turbo_worker_output(self, proc) -> None:
+        if proc is not self._turbo_proc:
+            return
+        raw = bytes(proc.readAllStandardOutput()).decode("utf-8", "replace")
+        if not raw:
+            return
+        self._turbo_buf += raw
+        while "\n" in self._turbo_buf:
+            line, self._turbo_buf = self._turbo_buf.split("\n", 1)
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                evt = json.loads(line)
+            except ValueError:
+                log(f"turbo worker: {line}")
+                continue
+            if not isinstance(evt, dict):
+                continue
+            etype = evt.get("event")
+            if etype == "ready":
+                self._turbo_decoder = str(evt.get("decoder") or "")
+                log(f"turbo worker ready: port={evt.get('port')} codec={evt.get('codec')} dec={self._turbo_decoder} hw={evt.get('hw')}")
+                w, h = self._turbo_target_size()
+                fps = int(self._settings.fps if self._settings.fps > 30 else 60)
+                use_virt = bool(self._turbo_pending_virtual)
+                self._link.send_turbo_start(
+                    udp_port=self._turbo_port,
+                    codec=str(evt.get("codec") or self._settings.turbo_codec),
+                    width=w,
+                    height=h,
+                    fps=fps,
+                    bitrate_mbps=int(self._settings.turbo_bitrate_mbps),
+                    use_virtual_display=use_virt,
+                )
+            elif etype == "first_frame":
+                w = int(evt.get("width") or 0)
+                h = int(evt.get("height") or 0)
+                if w > 1 and h > 1:
+                    self._stream_size = (w, h)
+                self._stream_source = "turbo"
+                self._connected = True
+                self._connected_at = datetime.now()
+                self._client_type = "mac"
+                self._active_present = self._present_mode_for("mac")
+                self._idle_panel.hide()
+                self._icon_label.hide()
+                self._status.hide()
+                self._lan_label.hide()
+                self._lan_btn.hide()
+                self._turbo_surface.show()
+                self._turbo_surface.raise_()
+                self._apply_video_layout()
+                self._sync_mouse_hook()
+                self._update_overlay()
+                log(f"turbo: first frame {w}x{h} dec={self._turbo_decoder}")
+                self._show_overlay_toast(
+                    tr(
+                        f"⚡ Turbo 已连接 · {w}×{h} ({self._turbo_decoder})",
+                        f"⚡ Turbo connected · {w}×{h} ({self._turbo_decoder})",
+                    ),
+                    3.0,
+                )
+            elif etype == "packet_loss":
+                now = time.monotonic()
+                if now - self._last_idr_req >= 0.4:
+                    self._last_idr_req = now
+                    self._link.send_turbo_idr()
+            elif etype == "stats":
+                fps = evt.get("fps")
+                if isinstance(fps, (int, float)) and fps > 0:
+                    self._live_fps = float(fps)
+                w = int(evt.get("width") or 0)
+                h = int(evt.get("height") or 0)
+                if w > 1 and h > 1 and self._stream_size != (w, h):
+                    self._stream_size = (w, h)
+                    self._apply_video_layout()
+            elif etype == "decoder_fallback":
+                self._turbo_decoder = str(evt.get("decoder") or "sw")
+                log(f"turbo: decoder fallback -> {self._turbo_decoder} ({evt.get('reason', '')})")
+                self._show_overlay_toast(
+                    tr(
+                        f"⚠ 硬件解码不可用，已切换软件解码 ({self._turbo_decoder})",
+                        f"⚠ HW decoder unavailable, switched to SW ({self._turbo_decoder})",
+                    ),
+                    5.0,
+                )
+            elif etype == "error":
+                msg = str(evt.get("msg") or "unknown error")
+                log(f"turbo worker error: {msg}")
+                self._show_overlay_toast(tr(f"⚠ Turbo 接收错误：{msg}", f"⚠ Turbo error: {msg}"), 6.0)
+                self._stop_turbo_stream(notify_mac=True)
+
+    def _on_turbo_worker_finished(self, exit_code: int, _exit_status, proc) -> None:
+        if proc is not self._turbo_proc:
+            return
+        log(f"turbo worker exited code={exit_code}")
+        self._turbo_proc = None
+        if self._turbo_active:
+            self._stop_turbo_stream(notify_mac=True)
+
+    def _on_turbo_requested(self, msg: dict) -> None:
+        use_virt = msg.get("useVirtualDisplay")
+        self._start_turbo_stream(use_virtual_display=bool(use_virt) if isinstance(use_virt, bool) else None)
+
+    def _on_turbo_started(self, msg: dict) -> None:
+        log(
+            f"turbo: mac started codec={msg.get('codec')} "
+            f"{msg.get('width')}x{msg.get('height')}@{msg.get('fps')} "
+            f"virtual={msg.get('virtualDisplay')}"
+        )
+
+    def _on_turbo_stopped(self, reason: str) -> None:
+        log(f"turbo: mac stopped ({reason})")
+        if self._turbo_active or self._turbo_proc is not None:
+            self._stop_turbo_stream(notify_mac=False)
+
+    def _on_turbo_error(self, code: str, message: str) -> None:
+        log(f"turbo: mac error [{code}] {message}")
+        if code == "screen_permission":
+            self._show_overlay_toast(
+                tr(
+                    "⚠ Mac 缺少录屏权限 · 请在系统设置 → 隐私与安全性 → 录屏中勾选 Airseam Companion",
+                    "⚠ Mac Screen Recording permission required for Turbo Mode",
+                ),
+                6.0,
+            )
+        else:
+            self._show_overlay_toast(tr(f"⚠ Turbo 启动失败：{message}", f"⚠ Turbo error: {message}"), 6.0)
+        self._stop_turbo_stream(notify_mac=False)
 
     def _on_link_ax_trusted_changed(self, trusted: bool) -> None:
         log(f"airseam link: mac ax_trusted={trusted}")
@@ -1457,6 +1762,7 @@ class ReceiverWindow(QWidget):
         log(f"restart uxplay: {reason}")
         self._restarting = True
         try:
+            self._stop_turbo_stream(notify_mac=True)
             self._uxplay_ready = False
             self._connected = False
             self._set_mac_capture(False, "restart")
@@ -1633,6 +1939,18 @@ class ReceiverWindow(QWidget):
         return 0, 0, cw, ch
 
     def _apply_video_layout(self) -> None:
+        if self._stream_source == "turbo" and self._turbo_surface.isVisible():
+            rect = wintypes.RECT()
+            user32.GetClientRect(int(self.winId()), ctypes.byref(rect))
+            x, y, w, h = self._compute_video_rect(
+                rect.right, rect.bottom, self._active_present, self._stream_size)
+            self._turbo_surface.setGeometry(x, y, w, h)
+            if self._turbo_proc and self._turbo_proc.state() != QProcess.ProcessState.NotRunning:
+                try:
+                    self._turbo_proc.write(b"expose\n")
+                except OSError:
+                    pass
+            return
         if not self._child_hwnd:
             return
         rect = wintypes.RECT()
@@ -1754,12 +2072,13 @@ class ReceiverWindow(QWidget):
 
     # ---------- uxplay 进程回调 ----------
     def _on_client_disconnected(self) -> None:
-        if not self._connected and not self._child_hwnd:
+        if not self._connected and not self._child_hwnd and self._stream_source != "turbo":
             return
         log("client disconnected")
         self._connected = False
         self._connected_at = None
         self._client_type = "other"
+        self._stream_source = ""
         self._stream_size = None
         self._live_fps = None
         self._live_rtt_ms = None
@@ -1890,6 +2209,9 @@ class ReceiverWindow(QWidget):
         if evt["model"]:
             self._on_client_connected(evt["model"])
         if not self._connected and evt["connected"]:
+            if self._turbo_active or self._turbo_proc is not None:
+                self._stop_turbo_stream(notify_mac=True)
+            self._stream_source = "airplay"
             self._connected = True
             self._connected_at = datetime.now()
             self._mdns_warning = ""
@@ -1897,7 +2219,7 @@ class ReceiverWindow(QWidget):
             self._sync_mouse_hook()
             if self._settings.connect_sound:
                 self._play_connect_sound()
-        if evt["disconnected"] and self._connected:
+        if evt["disconnected"] and self._connected and self._stream_source != "turbo":
             self._on_client_disconnected()
 
     def _on_uxplay_error(self, error, proc) -> None:
@@ -1992,6 +2314,12 @@ class ReceiverWindow(QWidget):
         menu.addAction(
             tr("刷新 AirPlay 广播（重启 Bonjour）", "Refresh AirPlay (Restart Bonjour)"),
             lambda: self._refresh_bonjour_and_restart("tray bonjour refresh"),
+        )
+        menu.addAction(
+            tr("停止极速投屏 (Turbo)", "Stop Turbo Stream")
+            if self._turbo_active
+            else tr("启动极速投屏 (Turbo)", "Start Turbo Stream"),
+            self._toggle_turbo_stream,
         )
         menu.addSeparator()
         menu.addAction(tr("显示方式：全屏拉伸", "Presentation: Fullscreen Stretch"), lambda: self.set_present("fullscreen"))
@@ -2104,6 +2432,23 @@ class ReceiverWindow(QWidget):
                 f"Mac 控制中{rtt}（按 {self._settings.link_toggle_key} 切回本机）",
                 f"Controlling Mac{rtt} (press {self._settings.link_toggle_key} to return)",
             ))
+            self._overlay.place(self._target_screen())
+            if not self._overlay.isVisible():
+                self._overlay.show()
+            return
+        if self._stream_source == "turbo" and self._connected:
+            size = (
+                f"{self._stream_size[0]}x{self._stream_size[1]}"
+                if self._stream_size
+                else ("Auto" if s.video_size == "auto" else s.video_size)
+            )
+            fps_txt = f" · {self._live_fps:.0f}fps" if self._live_fps is not None else ""
+            rtt_txt = f" · {self._link_rtt_ms:.0f}ms" if self._link_rtt_ms is not None else ""
+            ctrl = tr(
+                f" · Mac控制中({self._settings.link_toggle_key})",
+                f" · Mac Control({self._settings.link_toggle_key})",
+            ) if self._mac_input_active else ""
+            self._overlay.set_text(f"⚡ Turbo · {size}{fps_txt}{rtt_txt}{ctrl}")
             self._overlay.place(self._target_screen())
             if not self._overlay.isVisible():
                 self._overlay.show()
@@ -2236,6 +2581,7 @@ class ReceiverWindow(QWidget):
             self._hook.uninstall()
         self._link.stop()
         self._lan.stop()
+        self._stop_turbo_stream(notify_mac=True)
         self._stop_uxplay()
         set_prevent_sleep(False)
         log("shutdown complete")

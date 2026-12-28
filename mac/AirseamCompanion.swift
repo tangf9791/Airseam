@@ -31,7 +31,13 @@ final class AirseamCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
     private var discoveredMenu: NSMenu!
     private var displayMenu: NSMenu!
     private var accessMenuItem: NSMenuItem!
+    private var screenPermMenuItem: NSMenuItem!
+    private var turboMenuItem: NSMenuItem!
+    private var turboVirtualDisplayMenuItem: NSMenuItem!
     private var loginMenuItem: NSMenuItem!
+    private let turboStreamer = TurboStreamer()
+    private var preferVirtualDisplay = false
+    private var lastReportedScreenTrusted: Bool = CGPreflightScreenCaptureAccess()
 
     private var config = CompanionConfig(host: "127.0.0.1", backupHost: nil, port: 24810, token: "")
     private var connection: NWConnection?
@@ -68,6 +74,7 @@ final class AirseamCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
     private var heartbeatTimer: Timer?
     private var pathMonitor: NWPathMonitor?
     private var wakeObserver: NSObjectProtocol?
+    private var sleepObserver: NSObjectProtocol?
     private var lastReportedAxTrusted: Bool = AXIsProcessTrusted()
     private var hasAlertedAxInvalid = false
     private var pressedKeycodes: Set<CGKeyCode> = []
@@ -105,11 +112,13 @@ final class AirseamCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
         try? "".write(toFile: logPath, atomically: true, encoding: .utf8)
         loadConfig()
         parseCliArgs()
-        writeLog("launched v3.2.1 lang=\(isZh ? "zh" : "en") host=\(config.host) backup=\(config.backupHost ?? "") port=\(config.port) tokenLen=\(config.token.count)")
+        writeLog("launched v4.0.0 lang=\(isZh ? "zh" : "en") host=\(config.host) backup=\(config.backupHost ?? "") port=\(config.port) tokenLen=\(config.token.count)")
+        setupTurboCallbacks()
         setupStatusBar()
         let trusted = promptAccessibilityIfNeeded(prompt: true)
         lastReportedAxTrusted = trusted
-        writeLog("accessibility trusted=\(trusted)")
+        lastReportedScreenTrusted = CGPreflightScreenCaptureAccess()
+        writeLog("accessibility trusted=\(trusted) screenTrusted=\(lastReportedScreenTrusted)")
         startClipboardWatcher()
         startAccessibilityWatcher()
         startHeartbeatWatcher()
@@ -154,8 +163,13 @@ final class AirseamCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
             NSWorkspace.shared.notificationCenter.removeObserver(obs)
             wakeObserver = nil
         }
+        if let obs = sleepObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(obs)
+            sleepObserver = nil
+        }
         pathMonitor?.cancel()
         pathMonitor = nil
+        turboStreamer.stop(reason: "app_terminate")
         releaseAllInputs()
         airplayBrowser?.cancel()
         browser?.cancel()
@@ -246,9 +260,28 @@ final class AirseamCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
         menu.addItem(displayRoot)
         rebuildDisplayMenu()
 
+        turboMenuItem = NSMenuItem(title: t("⚡ 启动极速投屏 (Turbo)", "⚡ Start Turbo Stream"), action: #selector(toggleTurboStream), keyEquivalent: "t")
+        turboMenuItem.target = self
+        menu.addItem(turboMenuItem)
+
+        turboVirtualDisplayMenuItem = NSMenuItem(
+            title: t("极速投屏使用虚拟扩展屏（实验性）", "Turbo: Virtual Extended Display (Experimental)"),
+            action: #selector(toggleTurboVirtualDisplay),
+            keyEquivalent: ""
+        )
+        turboVirtualDisplayMenuItem.target = self
+        turboVirtualDisplayMenuItem.state = preferVirtualDisplay ? .on : .off
+        menu.addItem(turboVirtualDisplayMenuItem)
+
+        menu.addItem(NSMenuItem.separator())
+
         accessMenuItem = NSMenuItem(title: t("检查辅助功能权限", "Check Accessibility Permission"), action: #selector(checkAccessibility), keyEquivalent: "")
         accessMenuItem.target = self
         menu.addItem(accessMenuItem)
+
+        screenPermMenuItem = NSMenuItem(title: t("检查录屏权限", "Check Screen Recording Permission"), action: #selector(checkScreenRecording), keyEquivalent: "")
+        screenPermMenuItem.target = self
+        menu.addItem(screenPermMenuItem)
 
         loginMenuItem = NSMenuItem(title: t("登录时自动启动", "Launch at Login"), action: #selector(toggleLaunchAtLogin), keyEquivalent: "")
         loginMenuItem.target = self
@@ -269,6 +302,15 @@ final class AirseamCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
         accessMenuItem.title = trusted
             ? t("辅助功能权限：已授权 ✓", "Accessibility: Granted ✓")
             : t("⚠ 辅助功能未生效（若已勾选请点「-」移除再重加）", "⚠ Accessibility Inactive (remove '-' and re-add)")
+        let screenOk = CGPreflightScreenCaptureAccess()
+        screenPermMenuItem.title = screenOk
+            ? t("录屏权限：已授权 ✓", "Screen Recording: Granted ✓")
+            : t("⚠ 录屏权限未授权（极速投屏必需）", "⚠ Screen Recording Required (Turbo)")
+        turboMenuItem.title = turboStreamer.isRunning
+            ? t("⏹ 停止极速投屏 (Turbo)", "⏹ Stop Turbo Stream")
+            : t("⚡ 启动极速投屏 (Turbo)", "⚡ Start Turbo Stream")
+        turboMenuItem.isEnabled = (isConnected && isHandshaked) || turboStreamer.isRunning
+        turboVirtualDisplayMenuItem.state = preferVirtualDisplay ? .on : .off
         loginMenuItem.state = isLaunchAtLoginEnabled() ? .on : .off
         updateDetailText()
     }
@@ -557,6 +599,68 @@ final class AirseamCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
         updateStatusUI()
     }
 
+    @objc private func checkScreenRecording() {
+        let ok = CGPreflightScreenCaptureAccess()
+        if !ok {
+            CGRequestScreenCaptureAccess()
+            if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
+                NSWorkspace.shared.open(url)
+            }
+        }
+        writeLog("checkScreenRecording trusted=\(ok)")
+        updateStatusUI()
+    }
+
+    @objc private func toggleTurboStream() {
+        if turboStreamer.isRunning {
+            turboStreamer.stop(reason: "mac_menu")
+            return
+        }
+        guard isConnected && isHandshaked else {
+            return
+        }
+        if !CGPreflightScreenCaptureAccess() {
+            checkScreenRecording()
+            return
+        }
+        sendJSON(["type": "turbo_request", "useVirtualDisplay": preferVirtualDisplay])
+    }
+
+    @objc private func toggleTurboVirtualDisplay() {
+        preferVirtualDisplay.toggle()
+        turboVirtualDisplayMenuItem.state = preferVirtualDisplay ? .on : .off
+        writeLog("turbo virtual display preference=\(preferVirtualDisplay)")
+    }
+
+    private func setupTurboCallbacks() {
+        turboStreamer.onLog = { [weak self] msg in
+            self?.writeLog(msg)
+        }
+        turboStreamer.onStarted = { [weak self] codec, w, h, fps, virtualCreated in
+            guard let self = self else { return }
+            self.sendJSON([
+                "type": "turbo_started",
+                "codec": codec,
+                "width": w,
+                "height": h,
+                "fps": fps,
+                "virtualDisplay": virtualCreated,
+            ])
+            self.updateStatusUI()
+        }
+        turboStreamer.onStopped = { [weak self] reason in
+            guard let self = self else { return }
+            self.sendJSON(["type": "turbo_stopped", "reason": reason])
+            self.updateStatusUI()
+        }
+        turboStreamer.onError = { [weak self] code, msg in
+            guard let self = self else { return }
+            self.writeLog("turbo error [\(code)]: \(msg)")
+            self.sendJSON(["type": "turbo_error", "code": code, "message": msg])
+            self.updateStatusUI()
+        }
+    }
+
     @objc private func quitApp() {
         NSApplication.shared.terminate(nil)
     }
@@ -579,6 +683,9 @@ final class AirseamCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
             if ids.contains(id) { return id }
             return CGMainDisplayID()
         case .auto:
+            if let turboID = turboStreamer.activeDisplayID, ids.contains(turboID) {
+                return turboID
+            }
             if let ext = ids.first(where: { CGDisplayIsBuiltin($0) == 0 }) {
                 return ext
             }
@@ -723,6 +830,7 @@ final class AirseamCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
             case .waiting(let err):
                 self.isConnected = false
                 self.isHandshaked = false
+                self.turboStreamer.stop(reason: "link_waiting")
                 self.lastErrorText = self.t(
                     "等待网络/权限：\(err.localizedDescription)",
                     "Waiting for network/permission: \(err.localizedDescription)"
@@ -735,6 +843,7 @@ final class AirseamCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
             case .failed(let err):
                 self.isConnected = false
                 self.isHandshaked = false
+                self.turboStreamer.stop(reason: "link_failed")
                 self.lastErrorText = self.t(
                     "连接失败：\(err.localizedDescription)",
                     "Connection failed: \(err.localizedDescription)"
@@ -746,6 +855,7 @@ final class AirseamCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
             case .cancelled:
                 self.isConnected = false
                 self.isHandshaked = false
+                self.turboStreamer.stop(reason: "link_cancelled")
                 self.writeLog("state=cancelled (\(targetHost))")
                 DispatchQueue.main.async { self.releaseAllInputs() }
                 self.updateStatusUI()
@@ -778,13 +888,17 @@ final class AirseamCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
     private func sendHello() {
         let name = Host.current().localizedName ?? "Mac"
         let trusted = AXIsProcessTrusted()
+        let screenOk = CGPreflightScreenCaptureAccess()
         lastReportedAxTrusted = trusted
+        lastReportedScreenTrusted = screenOk
         sendJSON([
             "type": "hello",
-            "version": 1,
+            "version": 2,
             "token": config.token,
             "deviceName": name,
             "axTrusted": trusted,
+            "screenTrusted": screenOk,
+            "turboSupported": true,
         ])
     }
 
@@ -812,6 +926,7 @@ final class AirseamCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
             if isComplete || error != nil {
                 self.isConnected = false
                 self.isHandshaked = false
+                self.turboStreamer.stop(reason: "link_closed")
                 DispatchQueue.main.async { self.releaseAllInputs() }
                 self.updateStatusUI()
                 self.scheduleReconnect()
@@ -846,9 +961,41 @@ final class AirseamCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
             old?.cancel()
             isConnected = false
             isHandshaked = false
+            turboStreamer.stop(reason: "server_bye")
             DispatchQueue.main.async { self.releaseAllInputs() }
             updateStatusUI()
             scheduleReconnect(delay: 1.5)
+            return nil
+        case "turbo_start":
+            let udpPort = UInt16((obj["udpPort"] as? NSNumber)?.intValue ?? 24820)
+            let codec = (obj["codec"] as? String) ?? "hevc"
+            let w = (obj["width"] as? NSNumber)?.intValue ?? 2560
+            let h = (obj["height"] as? NSNumber)?.intValue ?? 1440
+            let fps = (obj["fps"] as? NSNumber)?.intValue ?? 60
+            let bitrate = (obj["bitrateMbps"] as? NSNumber)?.intValue ?? 20
+            let useVirt = (obj["useVirtualDisplay"] as? Bool) ?? preferVirtualDisplay
+            let targetHost = activeTargetHost.isEmpty ? config.host : activeTargetHost
+            var prefID: CGDirectDisplayID? = nil
+            if case .specific(let id) = displayChoice { prefID = id }
+            else if case .main = displayChoice { prefID = CGMainDisplayID() }
+            let cfg = TurboStreamer.Config(
+                host: targetHost,
+                udpPort: udpPort,
+                codec: codec,
+                width: w,
+                height: h,
+                fps: fps,
+                bitrateMbps: bitrate,
+                useVirtualDisplay: useVirt,
+                preferredDisplayID: prefID
+            )
+            turboStreamer.start(config: cfg)
+            return nil
+        case "turbo_stop":
+            turboStreamer.stop(reason: "windows_requested")
+            return nil
+        case "turbo_idr":
+            turboStreamer.requestKeyFrame()
             return nil
         case "error":
             let reason = (obj["reason"] as? String) ?? "unknown"
@@ -915,14 +1062,29 @@ final class AirseamCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
         axPollTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
             guard let self = self else { return }
             let trusted = AXIsProcessTrusted()
+            let screenOk = CGPreflightScreenCaptureAccess()
+            var changed = false
             if trusted != self.lastReportedAxTrusted {
                 self.lastReportedAxTrusted = trusted
                 self.writeLog("accessibility changed trusted=\(trusted)")
-                if self.isConnected {
-                    self.sendJSON(["type": "status", "axTrusted": trusted])
-                }
                 if trusted {
                     self.hasAlertedAxInvalid = false
+                }
+                changed = true
+            }
+            if screenOk != self.lastReportedScreenTrusted {
+                self.lastReportedScreenTrusted = screenOk
+                self.writeLog("screen recording changed trusted=\(screenOk)")
+                changed = true
+            }
+            if changed {
+                if self.isConnected {
+                    self.sendJSON([
+                        "type": "status",
+                        "axTrusted": trusted,
+                        "screenTrusted": screenOk,
+                        "turboSupported": true,
+                    ])
                 }
                 self.updateStatusUI()
             }
@@ -951,6 +1113,15 @@ final class AirseamCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
     }
 
     private func startNetworkAndWakeWatchers() {
+        sleepObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.willSleepNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self = self else { return }
+            self.writeLog("system will sleep, stopping turbo")
+            self.turboStreamer.stop(reason: "system_sleep")
+        }
         wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didWakeNotification,
             object: nil,

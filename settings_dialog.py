@@ -274,6 +274,29 @@ class SettingsDialog(QDialog):
         idx_spd = self.speed_combo.findData(settings.link_mouse_speed)
         self.speed_combo.setCurrentIndex(idx_spd if idx_spd >= 0 else 2)
 
+        self.turbo_codec_combo = QComboBox()
+        for label, val in localized_options("turbo_codec"):
+            self.turbo_codec_combo.addItem(label, val)
+        idx_tc = self.turbo_codec_combo.findData(settings.turbo_codec)
+        self.turbo_codec_combo.setCurrentIndex(idx_tc if idx_tc >= 0 else 0)
+
+        self.turbo_bitrate_combo = QComboBox()
+        for label, val in localized_options("turbo_bitrate_mbps"):
+            self.turbo_bitrate_combo.addItem(label, val)
+        idx_tb = self.turbo_bitrate_combo.findData(settings.turbo_bitrate_mbps)
+        self.turbo_bitrate_combo.setCurrentIndex(idx_tb if idx_tb >= 0 else 2)
+
+        self.turbo_jitter_combo = QComboBox()
+        for label, val in localized_options("turbo_jitter_ms"):
+            self.turbo_jitter_combo.addItem(label, val)
+        idx_tj = self.turbo_jitter_combo.findData(settings.turbo_jitter_ms)
+        self.turbo_jitter_combo.setCurrentIndex(idx_tj if idx_tj >= 0 else 1)
+
+        self.turbo_virtual_check = QCheckBox(tr(
+            "极速投屏使用 Mac 虚拟扩展屏（实验性，不占用物理主屏）",
+            "Turbo: use Mac virtual extended display (experimental)"))
+        self.turbo_virtual_check.setChecked(settings.turbo_virtual_display)
+
         self.link_status_label = QLabel(
             link_status or tr(
                 f"伴侣端口：{settings.link_port} · 等待 Mac 伴侣连接",
@@ -319,6 +342,10 @@ class SettingsDialog(QDialog):
         kform.addRow(tr("本机/Mac 切换键：", "Toggle key:"), self.toggle_key_combo)
         kform.addRow(tr("接管触发方式：", "Capture trigger:"), self.trigger_combo)
         kform.addRow(tr("鼠标灵敏度：", "Pointer speed:"), self.speed_combo)
+        kform.addRow(tr("Turbo 编码：", "Turbo codec:"), self.turbo_codec_combo)
+        kform.addRow(tr("Turbo 码率：", "Turbo bitrate:"), self.turbo_bitrate_combo)
+        kform.addRow(tr("Turbo 抗抖动缓冲：", "Turbo jitter buffer:"), self.turbo_jitter_combo)
+        kform.addRow("", self.turbo_virtual_check)
         kform.addRow("", self.link_status_label)
         kform.addRow("", self.link_token_label)
         kform.addRow("", self.lan_check)
@@ -544,6 +571,10 @@ class SettingsDialog(QDialog):
         self.toggle_key_combo.setCurrentIndex(max(0, self.toggle_key_combo.findData(d.link_toggle_key)))
         self.trigger_combo.setCurrentIndex(max(0, self.trigger_combo.findData(d.link_capture_trigger)))
         self.speed_combo.setCurrentIndex(max(0, self.speed_combo.findData(d.link_mouse_speed)))
+        self.turbo_codec_combo.setCurrentIndex(max(0, self.turbo_codec_combo.findData(d.turbo_codec)))
+        self.turbo_bitrate_combo.setCurrentIndex(max(0, self.turbo_bitrate_combo.findData(d.turbo_bitrate_mbps)))
+        self.turbo_jitter_combo.setCurrentIndex(max(0, self.turbo_jitter_combo.findData(d.turbo_jitter_ms)))
+        self.turbo_virtual_check.setChecked(d.turbo_virtual_display)
         self.ipv4_check.setChecked(d.force_ipv4)
         self.lan_check.setChecked(d.lan_share)
 
@@ -594,4 +625,9 @@ class SettingsDialog(QDialog):
         s.link_port = self._settings.link_port
         s.link_token = self._settings.link_token
         s.lan_share = self.lan_check.isChecked()
+        s.turbo_codec = self.turbo_codec_combo.currentData() or "hevc"
+        s.turbo_bitrate_mbps = int(self.turbo_bitrate_combo.currentData() or 20)
+        s.turbo_jitter_ms = int(self.turbo_jitter_combo.currentData() or 12)
+        s.turbo_virtual_display = self.turbo_virtual_check.isChecked()
+        s.turbo_port = self._settings.turbo_port
         return s

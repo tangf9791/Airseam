@@ -1,5 +1,13 @@
 # 更新日志
 
+## v4.0.0
+
+- **新增 Airseam Turbo 极速直连通道（Option A，与 AirPlay 双引擎并存）**：突破系统原生 AirPlay 协议的码率上限与发送缓冲限制，直接从 macOS 发送超低延迟硬件编码画面到 Windows：
+  - **macOS 原生引擎（`mac/TurboStreamer.swift`）**：`ScreenCaptureKit`（`queueDepth=3`, `showsCursor=true`, `sRGB`）+ `VTCompressionSession` 硬件编码（HEVC Main / H.264 High 自动回退、`AllowFrameReordering=false`、`DataRateLimits` 突发限速、BT.709）+ RFC 7798/6184 RTP/UDP 分片（1200B MTU），可选通过动态 ObjC 运行时创建 **`CGVirtualDisplay` 虚拟扩展屏**（零私有链接符号，兼容 Universal Binary）
+  - **Windows 零增量体积接收器（`turbo_receiver.py`）**：隔离的 `--turbo-worker` 子进程直接复用内置 **GStreamer 1.28.1**（`+0 MB`），默认 `d3d11h265dec` / `d3d12h265dec` 硬解直渲 `sync=false qos=false async=false`；硬解异常自动无缝回退 `avdec_h265` / `avdec_h264`；实时探测 `GstRTPPacketLost` 并经现有 `Airseam Link` TCP 信令毫秒级请求 `ForceKeyFrame`（IDR）恢复
+  - **控制与体验**：主界面仪表盘新增「⚡ 极速投屏 (Turbo)」按钮、托盘与 Mac 菜单栏均可一键启停、设置页支持编码/码率（8~40 Mbps）/抖动缓冲（5~30ms）/虚拟扩展屏切换，状态角标显示 `⚡ Turbo` 实时帧率与延迟；与 AirPlay 自动互斥，完全复用现有 `F4` 相对位移键鼠接管与双向剪贴板
+  - **协议升级**：`Airseam Link` 升至 v2（向后兼容 v3.x 旧伴侣），新增 `screenTrusted` 录屏权限上报、`turboSupported` 能力协商与 `turbo_request/start/stop/idr` 信令；`lanshare.py` 与 `setup-companion.sh` 同步支持分发与双文件编译 `TurboStreamer.swift`
+
 ## v3.2.1
 
 - **「刷新广播 / 修复」真正一键到位（消除 `FlClash` IPv6 竞态秒崩）**：将禁用虚拟 TUN（`FlClash` / `Mihomo` / `Meta Tunnel` / `Wintun`）IPv6 的逻辑提前到 `sc.exe start "Bonjour Service"` 之前执行，并将首次健康观测等待延长至 3.2 秒（保留兜底重试），修复需连点 2~3 次才能稳定启动的问题；修复提示补充「建议在 FlClash 设置关闭 TUN IPv6 防重启复发」

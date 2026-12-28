@@ -1,6 +1,6 @@
 ; Inno Setup 6 安装包脚本（Airseam Windows 客户端）
 #ifndef MyAppVersion
-  #define MyAppVersion "3.2.1"
+  #define MyAppVersion "4.0.0"
 #endif
 
 [Setup]

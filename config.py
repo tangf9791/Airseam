@@ -99,6 +99,23 @@ LINK_MOUSE_SPEEDS = [
     ("1.5×", 1.5),
     ("2.0×（快速）", 2.0),
 ]
+TURBO_CODECS = [
+    ("HEVC / H.265（推荐，低带宽高画质）", "hevc"),
+    ("H.264（兼容性最佳）", "h264"),
+]
+TURBO_BITRATES = [
+    ("8 Mbps（省带宽）", 8),
+    ("15 Mbps", 15),
+    ("20 Mbps（推荐）", 20),
+    ("30 Mbps（高清文本）", 30),
+    ("40 Mbps（极致清晰）", 40),
+]
+TURBO_JITTERS = [
+    ("5 ms（极低延迟，有线/近距离）", 5),
+    ("12 ms（推荐，平衡抗抖动）", 12),
+    ("20 ms（较稳）", 20),
+    ("30 ms（弱 Wi-Fi）", 30),
+]
 
 _OPTIONS_EN: dict[str, list[tuple[str, object]]] = {
     "language": LANGUAGE_OPTIONS,
@@ -169,6 +186,23 @@ _OPTIONS_EN: dict[str, list[tuple[str, object]]] = {
         ("1.5×", 1.5),
         ("2.0× (Fast)", 2.0),
     ],
+    "turbo_codec": [
+        ("HEVC / H.265 (Recommended)", "hevc"),
+        ("H.264 (Best Compatibility)", "h264"),
+    ],
+    "turbo_bitrate_mbps": [
+        ("8 Mbps (Low Bandwidth)", 8),
+        ("15 Mbps", 15),
+        ("20 Mbps (Recommended)", 20),
+        ("30 Mbps (Sharp Text)", 30),
+        ("40 Mbps (Ultra Crisp)", 40),
+    ],
+    "turbo_jitter_ms": [
+        ("5 ms (Ultra-Low Latency)", 5),
+        ("12 ms (Recommended)", 12),
+        ("20 ms (Balanced)", 20),
+        ("30 ms (Weak Wi-Fi)", 30),
+    ],
 }
 
 _OPTIONS_ZH: dict[str, list[tuple[str, object]]] = {
@@ -185,6 +219,9 @@ _OPTIONS_ZH: dict[str, list[tuple[str, object]]] = {
     "link_keymap_preset": LINK_KEYMAP_PRESETS,
     "link_toggle_key": LINK_TOGGLE_KEYS,
     "link_mouse_speed": LINK_MOUSE_SPEEDS,
+    "turbo_codec": TURBO_CODECS,
+    "turbo_bitrate_mbps": TURBO_BITRATES,
+    "turbo_jitter_ms": TURBO_JITTERS,
 }
 
 
@@ -208,6 +245,7 @@ _VALID = {
     "link_alt_tab_mode": {v for _, v in LINK_ALT_TAB_MODES},
     "link_keymap_preset": {v for _, v in LINK_KEYMAP_PRESETS},
     "link_toggle_key": {v for _, v in LINK_TOGGLE_KEYS},
+    "turbo_codec": {v for _, v in TURBO_CODECS},
 }
 
 
@@ -259,6 +297,11 @@ class Settings:
     link_natural_scroll: bool = True                # 与 Mac 触控板方向一致
     link_require_stream: bool = True                # 仅在投屏画面连接后允许接管键鼠
     lan_share: bool = False                 # 局域网分享 Mac 伴侣下载页
+    turbo_codec: str = "hevc"               # Airseam Turbo 编码：hevc | h264
+    turbo_bitrate_mbps: int = 20            # Turbo 目标码率 (Mbps)
+    turbo_jitter_ms: int = 12               # GStreamer rtpjitterbuffer 缓冲 (ms)
+    turbo_virtual_display: bool = False     # 是否请求 Mac 创建 CGVirtualDisplay 扩展屏
+    turbo_port: int = 24820                 # Turbo RTP/UDP 接收起始端口
 
     def uxplay_args(self) -> list[str]:
         """把设置翻译成 uxplay 命令行参数。"""
@@ -341,6 +384,15 @@ def _sanitize(s: Settings) -> Settings:
     if (not isinstance(s.link_port, int) or isinstance(s.link_port, bool)
             or not (1024 <= s.link_port <= 65535)):
         s.link_port = 24810
+    if (not isinstance(s.turbo_port, int) or isinstance(s.turbo_port, bool)
+            or not (1024 <= s.turbo_port <= 65535)):
+        s.turbo_port = 24820
+    if (not isinstance(s.turbo_bitrate_mbps, int) or isinstance(s.turbo_bitrate_mbps, bool)
+            or s.turbo_bitrate_mbps not in (8, 15, 20, 30, 40)):
+        s.turbo_bitrate_mbps = 20
+    if (not isinstance(s.turbo_jitter_ms, int) or isinstance(s.turbo_jitter_ms, bool)
+            or s.turbo_jitter_ms not in (5, 12, 20, 30)):
+        s.turbo_jitter_ms = 12
     s.link_token = (s.link_token or "").strip()
     if not s.link_token:
         s.link_token = str(secrets.randbelow(900000) + 100000)

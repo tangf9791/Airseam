@@ -22,7 +22,7 @@ _COPY = {
     "zh": {
         "title": "Airseam · Mac 伴侣下载与配对",
         "h1": "Airseam Mac 伴侣",
-        "sub": "原生菜单栏应用（Apple Silicon + Intel 通用）· 自动发现本机 · 键鼠接管与剪贴板同步",
+        "sub": "原生菜单栏应用（Apple Silicon + Intel 通用）· 自动发现本机 · 极速投屏 (Turbo) · 键鼠接管与剪贴板同步",
         "code_label": "6 位配对口令",
         "addr": "Windows 地址：{ip}:{link_port}（支持局域网自动发现）",
         "copy_btn": "复制口令",
@@ -30,7 +30,7 @@ _COPY = {
         "dl_btn": "一键下载 Mac 伴侣 (.dmg)",
         "s1": "双击打开 <b>Airseam-Companion.dmg</b>，把 <b>Airseam Companion</b> 拖进 <b>Applications（应用程序）</b>；",
         "s2": "打开后会自动发现这台 Windows 电脑，在弹窗中输入上方 <b>6 位配对口令</b>；",
-        "s3": "按提示在「系统设置 → 隐私与安全性」开启 <b>辅助功能</b> 与 <b>本地网络</b> 权限即可使用。",
+        "s3": "按提示在「系统设置 → 隐私与安全性」开启 <b>辅助功能</b>、<b>本地网络</b> 与 <b>录屏权限</b>（Turbo 极速投屏用）即可使用。",
         "warn": "首次打开如遇 macOS 提示“无法验证开发者”，前往「系统设置 → 隐私与安全性」底部点击一次 <b>「仍要打开」</b> 即可永久放行。",
         "dev_summary": "开发者选项：通过终端编译源码安装",
         "dev_copy": "复制终端命令",
@@ -42,7 +42,7 @@ _COPY = {
     "en": {
         "title": "Airseam · Mac Companion Download & Pairing",
         "h1": "Airseam Mac Companion",
-        "sub": "Universal macOS Menu-Bar App (Apple Silicon + Intel) · Auto-Discovery · Keyboard, Mouse & Clipboard",
+        "sub": "Universal macOS Menu-Bar App (Apple Silicon + Intel) · Auto-Discovery · Turbo Mode · Keyboard, Mouse & Clipboard",
         "code_label": "6-Digit Pairing Code",
         "addr": "Windows Host: {ip}:{link_port} (auto-discovered via Bonjour)",
         "copy_btn": "Copy Code",
@@ -50,7 +50,7 @@ _COPY = {
         "dl_btn": "Download Mac Companion (.dmg)",
         "s1": "Open <b>Airseam-Companion.dmg</b> and drag <b>Airseam Companion</b> into <b>Applications</b>;",
         "s2": "Launch the app — it auto-discovers this Windows PC; enter the <b>6-digit code</b> above;",
-        "s3": "Grant <b>Accessibility</b> &amp; <b>Local Network</b> permissions when prompted.",
+        "s3": "Grant <b>Accessibility</b>, <b>Local Network</b> &amp; <b>Screen Recording</b> (for Turbo Mode) permissions when prompted.",
         "warn": "First launch note: if macOS blocks the ad-hoc signed app, open <b>System Settings → Privacy &amp; Security</b> and click <b>Open Anyway</b> once.",
         "dev_summary": "Developer fallback: build from Swift source via Terminal",
         "dev_copy": "Copy Terminal Command",
@@ -234,7 +234,7 @@ def render_share_page(ip: str, share_port: int, link_port: int, link_token: str,
 
 
 class _Handler(BaseHTTPRequestHandler):
-    server_version = "AirseamLanShare/3.2"
+    server_version = "AirseamLanShare/4.0"
 
     def log_message(self, fmt, *args):
         pass
@@ -299,6 +299,19 @@ class _Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def _send_turbo_swift(self) -> None:
+        text = mac_asset_text("TurboStreamer.swift")
+        if text is None:
+            self.send_error(404, "TurboStreamer.swift unavailable")
+            return
+        data = text.encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(data)
+
     def _detect_req_lang(self, query: str) -> str:
         for part in query.split("&"):
             if part.startswith("lang="):
@@ -321,6 +334,8 @@ class _Handler(BaseHTTPRequestHandler):
             self._send_companion_sh()
         elif path == "/AirseamCompanion.swift":
             self._send_companion_swift()
+        elif path == "/TurboStreamer.swift":
+            self._send_turbo_swift()
         elif path in ("/", "/index.html"):
             body = render_share_page(
                 cached_local_ip() or "127.0.0.1",

@@ -21,7 +21,7 @@ jobs:
         env:
           QT_QPA_PLATFORM: offscreen
         run: |
-          python -m py_compile main.py win32_hooks.py runtime_ops.py i18n.py config.py settings_dialog.py airseam_link.py link_protocol.py lanshare.py netutil.py netopt.py netdiag.py tools/stream_stats.py tests/test_core.py
+          python -m py_compile main.py turbo_receiver.py win32_hooks.py runtime_ops.py i18n.py config.py settings_dialog.py airseam_link.py link_protocol.py lanshare.py netutil.py netopt.py netdiag.py tools/stream_stats.py tests/test_core.py
           python -m pytest -v
 
   build-mac-companion:
@@ -37,11 +37,13 @@ jobs:
           DMG_DIR="$STAGE/dmg"
           mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$ICONSET" "$DMG_DIR"
 
-          swiftc -O -target arm64-apple-macos13.0 mac/AirseamCompanion.swift \
+          swiftc -O -target arm64-apple-macos13.0 mac/AirseamCompanion.swift mac/TurboStreamer.swift \
             -framework AppKit -framework CoreGraphics -framework Network -framework ApplicationServices \
+            -framework ScreenCaptureKit -framework VideoToolbox -framework CoreMedia -framework CoreVideo \
             -o "$STAGE/AirseamCompanion-arm64"
-          swiftc -O -target x86_64-apple-macos13.0 mac/AirseamCompanion.swift \
+          swiftc -O -target x86_64-apple-macos13.0 mac/AirseamCompanion.swift mac/TurboStreamer.swift \
             -framework AppKit -framework CoreGraphics -framework Network -framework ApplicationServices \
+            -framework ScreenCaptureKit -framework VideoToolbox -framework CoreMedia -framework CoreVideo \
             -o "$STAGE/AirseamCompanion-x86_64"
           lipo -create "$STAGE/AirseamCompanion-arm64" "$STAGE/AirseamCompanion-x86_64" \
             -output "$APP/Contents/MacOS/AirseamCompanion"
@@ -69,7 +71,7 @@ jobs:
             <key>CFBundlePackageType</key>
             <string>APPL</string>
             <key>CFBundleShortVersionString</key>
-            <string>3.2.1</string>
+            <string>4.0.0</string>
             <key>LSMinimumSystemVersion</key>
             <string>13.0</string>
             <key>LSUIElement</key>

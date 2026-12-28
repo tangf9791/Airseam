@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version (without leading v, e.g. 3.2.1)"
+        description: "Release version (without leading v, e.g. 4.0.0)"
         required: true
-        default: "3.2.1"
+        default: "4.0.0"
 
 permissions:
   contents: write
@@ -37,11 +37,13 @@ jobs:
           DMG_DIR="$STAGE/dmg"
           mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$ICONSET" "$DMG_DIR"
 
-          swiftc -O -target arm64-apple-macos13.0 mac/AirseamCompanion.swift \
+          swiftc -O -target arm64-apple-macos13.0 mac/AirseamCompanion.swift mac/TurboStreamer.swift \
             -framework AppKit -framework CoreGraphics -framework Network -framework ApplicationServices \
+            -framework ScreenCaptureKit -framework VideoToolbox -framework CoreMedia -framework CoreVideo \
             -o "$STAGE/AirseamCompanion-arm64"
-          swiftc -O -target x86_64-apple-macos13.0 mac/AirseamCompanion.swift \
+          swiftc -O -target x86_64-apple-macos13.0 mac/AirseamCompanion.swift mac/TurboStreamer.swift \
             -framework AppKit -framework CoreGraphics -framework Network -framework ApplicationServices \
+            -framework ScreenCaptureKit -framework VideoToolbox -framework CoreMedia -framework CoreVideo \
             -o "$STAGE/AirseamCompanion-x86_64"
           lipo -create "$STAGE/AirseamCompanion-arm64" "$STAGE/AirseamCompanion-x86_64" \
             -output "$APP/Contents/MacOS/AirseamCompanion"

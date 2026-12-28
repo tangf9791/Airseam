@@ -6,7 +6,8 @@ from __future__ import annotations
 import json
 
 DEFAULT_LINK_PORT = 24810
-PROTOCOL_VERSION = 1
+DEFAULT_TURBO_PORT = 24820
+PROTOCOL_VERSION = 2
 
 # Windows Virtual-Key -> macOS Quartz CGKeyCode (US ANSI layout)
 VK_TO_MAC_KEYCODE: dict[int, int] = {

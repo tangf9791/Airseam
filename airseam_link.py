@@ -27,6 +27,12 @@ class AirseamLinkServer(QObject):
     clipboard_received = pyqtSignal(str)
     rtt_updated = pyqtSignal(float)
     ax_trusted_changed = pyqtSignal(bool)
+    screen_trusted_changed = pyqtSignal(bool)
+    turbo_supported_changed = pyqtSignal(bool)
+    turbo_requested = pyqtSignal(dict)
+    turbo_started = pyqtSignal(dict)
+    turbo_stopped = pyqtSignal(str)
+    turbo_error = pyqtSignal(str, str)
     mac_airplay_names_changed = pyqtSignal(list)
 
     def __init__(self, parent=None, log_fn=None):
@@ -47,6 +53,8 @@ class AirseamLinkServer(QObject):
         self._connected: bool = False
         self._last_rx_time: float = 0.0
         self._peer_ax_trusted: bool = True
+        self._peer_screen_trusted: bool = True
+        self._peer_turbo_supported: bool = False
         self._peer_airplay_names: list[str] | None = None
         self._last_move_ts: float = 0.0
         self._delta_lock = threading.Lock()
@@ -74,6 +82,14 @@ class AirseamLinkServer(QObject):
     @property
     def peer_ax_trusted(self) -> bool:
         return self._peer_ax_trusted
+
+    @property
+    def peer_screen_trusted(self) -> bool:
+        return self._peer_screen_trusted
+
+    @property
+    def peer_turbo_supported(self) -> bool:
+        return self._peer_turbo_supported
 
     @property
     def peer_airplay_names(self) -> list[str] | None:
@@ -201,6 +217,8 @@ class AirseamLinkServer(QObject):
         self._peer_label = label if state else ""
         if not state:
             self._set_ax_trusted(True)
+            self._set_screen_trusted(True)
+            self._set_turbo_supported(False)
             self._peer_airplay_names = None
         if changed:
             self.connected_changed.emit(state, self._peer_label)
@@ -210,6 +228,18 @@ class AirseamLinkServer(QObject):
         if trusted != self._peer_ax_trusted:
             self._peer_ax_trusted = trusted
             self.ax_trusted_changed.emit(trusted)
+
+    def _set_screen_trusted(self, trusted: bool) -> None:
+        trusted = bool(trusted)
+        if trusted != self._peer_screen_trusted:
+            self._peer_screen_trusted = trusted
+            self.screen_trusted_changed.emit(trusted)
+
+    def _set_turbo_supported(self, supported: bool) -> None:
+        supported = bool(supported)
+        if supported != self._peer_turbo_supported:
+            self._peer_turbo_supported = supported
+            self.turbo_supported_changed.emit(supported)
 
     def _enqueue(self, payload: dict) -> None:
         if not self._connected or self._stop_event.is_set():
@@ -309,6 +339,33 @@ class AirseamLinkServer(QObject):
                         pass
             return
         self._enqueue(payload)
+
+    def send_turbo_start(
+        self,
+        udp_port: int,
+        codec: str,
+        width: int,
+        height: int,
+        fps: int,
+        bitrate_mbps: int,
+        use_virtual_display: bool,
+    ) -> None:
+        self._enqueue({
+            "type": "turbo_start",
+            "udpPort": int(udp_port),
+            "codec": str(codec),
+            "width": int(width),
+            "height": int(height),
+            "fps": int(fps),
+            "bitrateMbps": int(bitrate_mbps),
+            "useVirtualDisplay": bool(use_virtual_display),
+        })
+
+    def send_turbo_stop(self) -> None:
+        self._enqueue({"type": "turbo_stop"})
+
+    def send_turbo_idr(self) -> None:
+        self._enqueue({"type": "turbo_idr"})
 
     def _sender_loop(self) -> None:
         while not self._stop_event.is_set():
@@ -454,8 +511,20 @@ class AirseamLinkServer(QObject):
                             self._set_ax_trusted(ax)
                         else:
                             self._set_ax_trusted(True)
+                        scr = msg.get("screenTrusted")
+                        if isinstance(scr, bool):
+                            self._set_screen_trusted(scr)
+                        else:
+                            self._set_screen_trusted(True)
+                        tsup = msg.get("turboSupported")
+                        self._set_turbo_supported(bool(tsup) if isinstance(tsup, bool) else False)
                         label = f"{dev} ({peer_ip})"
-                        self._log_fn(f"airseam link: authenticated {label} ax_trusted={self._peer_ax_trusted}")
+                        self._log_fn(
+                            f"airseam link: authenticated {label} "
+                            f"ax_trusted={self._peer_ax_trusted} "
+                            f"screen_trusted={self._peer_screen_trusted} "
+                            f"turbo={self._peer_turbo_supported}"
+                        )
                         self._set_connected(True, label)
                         try:
                             conn.sendall(encode_msg({
@@ -471,6 +540,24 @@ class AirseamLinkServer(QObject):
                         if isinstance(ax, bool):
                             self._log_fn(f"airseam link: status ax_trusted={ax}")
                             self._set_ax_trusted(ax)
+                        scr = msg.get("screenTrusted")
+                        if isinstance(scr, bool):
+                            self._log_fn(f"airseam link: status screen_trusted={scr}")
+                            self._set_screen_trusted(scr)
+                        tsup = msg.get("turboSupported")
+                        if isinstance(tsup, bool):
+                            self._set_turbo_supported(tsup)
+                    elif mtype == "turbo_request":
+                        self.turbo_requested.emit(dict(msg))
+                    elif mtype == "turbo_started":
+                        self.turbo_started.emit(dict(msg))
+                    elif mtype == "turbo_stopped":
+                        self.turbo_stopped.emit(str(msg.get("reason") or ""))
+                    elif mtype == "turbo_error":
+                        self.turbo_error.emit(
+                            str(msg.get("code") or ""),
+                            str(msg.get("message") or ""),
+                        )
                     elif mtype == "airplay_scan":
                         raw_names = msg.get("names")
                         if isinstance(raw_names, list):

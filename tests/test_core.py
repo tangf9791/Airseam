@@ -775,7 +775,7 @@ def test_mac_companion_v300_autodiscovery_and_guards():
     sh = runtime_ops.mac_asset_text("setup-companion.sh")
     assert sh is not None
     assert "NSBonjourServices" in sh
-    assert "3.2.1" in sh
+    assert "4.0.0" in sh
 
 
 def test_runtime_ops_onedir_and_mdns_helpers(tmp_path, monkeypatch):
@@ -791,7 +791,7 @@ def test_runtime_ops_onedir_and_mdns_helpers(tmp_path, monkeypatch):
     monkeypatch.setattr(sys, "frozen", True, raising=False)
     monkeypatch.setattr(sys, "executable", str(app_dir / "Airseam.exe"), raising=False)
     monkeypatch.setattr(sys, "_MEIPASS", str(internal), raising=False)
-    assert runtime_ops.ensure_uxplay_runtime("3.2.1") == ux_exe
+    assert runtime_ops.ensure_uxplay_runtime("4.0.0") == ux_exe
     assert runtime_ops.resolve_uxplay() == ux_exe
 
 
@@ -1018,7 +1018,7 @@ def test_swift_v310_bilingual_and_guards():
     swift = runtime_ops.mac_asset_text("AirseamCompanion.swift")
     assert swift is not None
     assert "Locale.preferredLanguages" in swift
-    assert "launched v3.2.1" in swift
+    assert "launched v4.0.0" in swift
     assert "release_all" in swift
     assert "releaseAllInputs" in swift
     assert "axTrusted" in swift
@@ -1462,6 +1462,179 @@ def test_swift_v321_heartbeat_watchdog_wake_and_airplay_plist():
         txt = (ROOT / rel).read_text(encoding="utf-8")
         assert "_airplay._tcp" in txt, f"Missing _airplay._tcp in {rel}"
         assert "_airseam-link._tcp" in txt, f"Missing _airseam-link._tcp in {rel}"
+
+
+def test_turbo_pipeline_desc_builder():
+    import turbo_receiver
+
+    hevc_hw, dec1 = turbo_receiver.build_turbo_pipeline_desc(24820, "hevc", "d3d11videosink", True, 12)
+    assert dec1 == "d3d11h265dec"
+    assert "port=24820" in hevc_hw
+    assert "encoding-name=H265" in hevc_hw
+    assert "latency=12" in hevc_hw
+    assert "d3d11videosink name=sink sync=false qos=false async=false" in hevc_hw
+
+    h264_d12, dec2 = turbo_receiver.build_turbo_pipeline_desc(24825, "h264", "d3d12videosink", True, 5)
+    assert dec2 == "d3d12h264dec"
+    assert "encoding-name=H264" in h264_d12
+    assert "rtph264depay" in h264_d12
+
+    hevc_sw, dec3 = turbo_receiver.build_turbo_pipeline_desc(24820, "hevc", "auto", False, 20)
+    assert dec3 == "avdec_h265"
+    assert "videoconvert !" in hevc_sw
+    assert "d3d11videosink" in hevc_sw
+
+
+def test_turbo_gstreamer_real_self_test():
+    import turbo_receiver
+
+    if turbo_receiver._resolve_uxplay_dir() is None:
+        pytest.skip("bundled uxplay GStreamer runtime not present")
+    assert turbo_receiver.run_turbo_worker(["--self-test"]) == 0
+
+
+def test_airseam_link_turbo_signaling_roundtrip():
+    app = _qapp()
+    srv = airseam_link.AirseamLinkServer()
+    reqs: list[dict] = []
+    started: list[dict] = []
+    stopped: list[str] = []
+    errors: list[tuple[str, str]] = []
+    srv.turbo_requested.connect(lambda m: reqs.append(m))
+    srv.turbo_started.connect(lambda m: started.append(m))
+    srv.turbo_stopped.connect(lambda r: stopped.append(r))
+    srv.turbo_error.connect(lambda c, m: errors.append((c, m)))
+    ok, _ = srv.start(port=0, token="778899")
+    assert ok
+
+    cli = socket.create_connection(("127.0.0.1", srv.port), timeout=3.0)
+    try:
+        cli.settimeout(3.0)
+        cli.sendall(link_protocol.encode_msg({
+            "type": "hello",
+            "version": 2,
+            "token": "778899",
+            "deviceName": "TurboMac",
+            "axTrusted": True,
+            "screenTrusted": False,
+            "turboSupported": True,
+        }))
+        f = cli.makefile("rb")
+        welcome = link_protocol.decode_msg(f.readline())
+        assert welcome is not None and welcome["type"] == "welcome"
+        assert welcome["version"] == 2
+
+        deadline = time.monotonic() + 2.0
+        while not srv.is_connected and time.monotonic() < deadline:
+            app.processEvents()
+            time.sleep(0.02)
+        assert srv.peer_turbo_supported is True
+        assert srv.peer_screen_trusted is False
+
+        srv.send_turbo_start(24820, "hevc", 2560, 1440, 60, 20, True)
+        srv.send_turbo_idr()
+        srv.send_turbo_stop()
+        assert link_protocol.decode_msg(f.readline()) == {
+            "type": "turbo_start",
+            "udpPort": 24820,
+            "codec": "hevc",
+            "width": 2560,
+            "height": 1440,
+            "fps": 60,
+            "bitrateMbps": 20,
+            "useVirtualDisplay": True,
+        }
+        assert link_protocol.decode_msg(f.readline()) == {"type": "turbo_idr"}
+        assert link_protocol.decode_msg(f.readline()) == {"type": "turbo_stop"}
+
+        cli.sendall(link_protocol.encode_msg({"type": "status", "screenTrusted": True, "turboSupported": True}))
+        cli.sendall(link_protocol.encode_msg({"type": "turbo_request", "useVirtualDisplay": False}))
+        cli.sendall(link_protocol.encode_msg({"type": "turbo_started", "codec": "hevc", "width": 2560, "height": 1440, "fps": 60}))
+        cli.sendall(link_protocol.encode_msg({"type": "turbo_error", "code": "screen_permission", "message": "denied"}))
+        cli.sendall(link_protocol.encode_msg({"type": "turbo_stopped", "reason": "mac_menu"}))
+        deadline = time.monotonic() + 2.0
+        while (not reqs or not started or not errors or not stopped or not srv.peer_screen_trusted) and time.monotonic() < deadline:
+            app.processEvents()
+            time.sleep(0.02)
+        assert srv.peer_screen_trusted is True
+        assert reqs == [{"type": "turbo_request", "useVirtualDisplay": False}]
+        assert started[0]["codec"] == "hevc"
+        assert errors == [("screen_permission", "denied")]
+        assert stopped == ["mac_menu"]
+    finally:
+        cli.close()
+        srv.stop()
+
+
+def test_turbo_config_validation_and_settings_dialog():
+    _qapp()
+    s = config.Settings(
+        turbo_codec="invalid",
+        turbo_bitrate_mbps=999,
+        turbo_jitter_ms=777,
+        turbo_port=12,
+        turbo_virtual_display=True,
+    )
+    config._sanitize(s)
+    assert s.turbo_codec == "hevc"
+    assert s.turbo_bitrate_mbps == 20
+    assert s.turbo_jitter_ms == 12
+    assert s.turbo_port == 24820
+    assert s.turbo_virtual_display is True
+
+    dlg = SettingsDialog(s, is_streaming=False)
+    try:
+        dlg.turbo_codec_combo.setCurrentIndex(dlg.turbo_codec_combo.findData("h264"))
+        dlg.turbo_bitrate_combo.setCurrentIndex(dlg.turbo_bitrate_combo.findData(30))
+        dlg.turbo_jitter_combo.setCurrentIndex(dlg.turbo_jitter_combo.findData(5))
+        dlg.turbo_virtual_check.setChecked(True)
+        res = dlg.result_settings()
+        assert res.turbo_codec == "h264"
+        assert res.turbo_bitrate_mbps == 30
+        assert res.turbo_jitter_ms == 5
+        assert res.turbo_virtual_display is True
+        assert res.turbo_port == 24820
+    finally:
+        dlg.close()
+
+
+def test_swift_v400_turbo_streamer_and_ci_frameworks():
+    turbo = runtime_ops.mac_asset_text("TurboStreamer.swift")
+    assert turbo is not None
+    assert "ScreenCaptureKit" in turbo
+    assert "VideoToolbox" in turbo
+    assert "CGVirtualDisplayDescriptor" in turbo
+    assert "NSClassFromString" in turbo
+    assert "showsCursor = true" in turbo
+    assert "AllowFrameReordering" in turbo
+    assert "DataRateLimits" in turbo
+    assert "125_000.0 * 1.35" in turbo
+
+    swift = runtime_ops.mac_asset_text("AirseamCompanion.swift")
+    assert swift is not None
+    assert "turboStreamer" in swift
+    assert "turboSupported" in swift
+    assert "screenTrusted" in swift
+    assert "CGPreflightScreenCaptureAccess" in swift
+
+    for rel in (
+        ".github/workflows/ci.yml",
+        ".github/workflows/release.yml",
+        "mac/setup-companion.sh",
+    ):
+        txt = (ROOT / rel).read_text(encoding="utf-8")
+        assert "TurboStreamer.swift" in txt, f"Missing TurboStreamer.swift in {rel}"
+        assert "ScreenCaptureKit" in txt, f"Missing ScreenCaptureKit in {rel}"
+        assert "VideoToolbox" in txt, f"Missing VideoToolbox in {rel}"
+
+
+def test_lanshare_serves_turbo_swift():
+    assert runtime_ops.mac_asset_text("TurboStreamer.swift") is not None
+    assert "/TurboStreamer.swift" in (ROOT / "lanshare.py").read_text(encoding="utf-8")
+    page = lanshare.render_share_page("192.168.10.40", 8123, 24810, "918273", lang="zh")
+    assert "Turbo" in page
+    assert "录屏权限" in page
+
 
 
 

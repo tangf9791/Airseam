@@ -15,6 +15,7 @@ PLIST_PATH="$APP_DIR/Contents/Info.plist"
 CONF_DIR="$HOME/.config"
 CONF_PATH="$CONF_DIR/airseam-companion.json"
 TMP_SWIFT="/tmp/AirseamCompanion-$$.swift"
+TMP_TURBO="/tmp/TurboStreamer-$$.swift"
 
 say() { printf "\033[1;36m[Airseam]\033[0m %s\n" "$1"; }
 die() { printf "\033[1;31m[Airseam]\033[0m %s\n" "$1" >&2; exit 1; }
@@ -30,17 +31,20 @@ if ! command -v swiftc >/dev/null 2>&1; then
 fi
 
 BASE_URL="http://${PC_IP}:${SHARE_PORT}"
-say "正在从 ${BASE_URL} 下载 AirseamCompanion.swift…"
+say "正在从 ${BASE_URL} 下载 AirseamCompanion.swift 与 TurboStreamer.swift…"
 curl -fsSL "${BASE_URL}/AirseamCompanion.swift" -o "$TMP_SWIFT" \
   || die "下载失败，请确认 Windows 端 Airseam 正在运行且处于同一局域网。"
+curl -fsSL "${BASE_URL}/TurboStreamer.swift" -o "$TMP_TURBO" \
+  || die "下载 TurboStreamer.swift 失败，请确认 Windows 端 Airseam 为 v4.0.0+。"
 
-say "正在原生编译 Airseam Companion.app（约 3~5 秒）…"
+say "正在原生编译 Airseam Companion.app（约 4~6 秒）…"
 mkdir -p "$BIN_DIR" "$CONF_DIR" || die "创建目录失败。"
 
-swiftc -O "$TMP_SWIFT" \
+swiftc -O "$TMP_SWIFT" "$TMP_TURBO" \
   -framework AppKit -framework CoreGraphics -framework Network -framework ApplicationServices \
+  -framework ScreenCaptureKit -framework VideoToolbox -framework CoreMedia -framework CoreVideo \
   -o "$BIN_PATH" || die "编译失败。"
-rm -f "$TMP_SWIFT"
+rm -f "$TMP_SWIFT" "$TMP_TURBO"
 
 cat > "$PLIST_PATH" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -56,7 +60,7 @@ cat > "$PLIST_PATH" <<EOF
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>3.2.1</string>
+  <string>4.0.0</string>
   <key>LSUIElement</key>
   <true/>
   <key>NSBonjourServices</key>
