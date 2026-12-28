@@ -1469,20 +1469,28 @@ def test_turbo_pipeline_desc_builder():
 
     hevc_hw, dec1 = turbo_receiver.build_turbo_pipeline_desc(24820, "hevc", "d3d11videosink", True, 12)
     assert dec1 == "d3d11h265dec"
-    assert "port=24820" in hevc_hw
-    assert "encoding-name=H265" in hevc_hw
-    assert "latency=12" in hevc_hw
-    assert "d3d11videosink name=sink sync=false qos=false async=false" in hevc_hw
+    assert "appsrc name=src" in hevc_hw
+    assert "video/x-h265,stream-format=byte-stream,alignment=au" in hevc_hw
+    assert "discard-corrupted-frames=true" in hevc_hw
+    assert "d3d11videosink name=sink sync=false qos=false async=false enable-last-sample=false enable-navigation-events=false" in hevc_hw
 
     h264_d12, dec2 = turbo_receiver.build_turbo_pipeline_desc(24825, "h264", "d3d12videosink", True, 5)
     assert dec2 == "d3d12h264dec"
-    assert "encoding-name=H264" in h264_d12
-    assert "rtph264depay" in h264_d12
+    assert "video/x-h264,stream-format=byte-stream,alignment=au" in h264_d12
+    assert "h264parse config-interval=-1" in h264_d12
 
     hevc_sw, dec3 = turbo_receiver.build_turbo_pipeline_desc(24820, "hevc", "auto", False, 20)
     assert dec3 == "avdec_h265"
     assert "videoconvert !" in hevc_sw
     assert "d3d11videosink" in hevc_sw
+
+
+def test_turbo_tcp_appsrc_self_test():
+    import turbo_receiver
+
+    if turbo_receiver._resolve_uxplay_dir() is None:
+        pytest.skip("bundled uxplay GStreamer runtime not present")
+    assert turbo_receiver.run_turbo_worker(["--self-test"]) == 0
 
 
 def test_turbo_gstreamer_real_self_test():
@@ -1648,8 +1656,13 @@ def test_swift_v400_turbo_streamer_and_ci_frameworks():
     assert "NSClassFromString" in turbo
     assert "showsCursor = true" in turbo
     assert "AllowFrameReordering" in turbo
+    assert "EnableLowLatencyRateControl" in turbo
+    assert "MaxFrameDelayCount" in turbo
+    assert "inFlightFrames" in turbo
+    assert "NWProtocolTCP.Options" in turbo
+    assert "AnnexBAccessUnitBuilder" in turbo
     assert "DataRateLimits" in turbo
-    assert "125_000.0 * 1.35" in turbo
+    assert "125_000.0 * 1.5" in turbo
 
     swift = runtime_ops.mac_asset_text("AirseamCompanion.swift")
     assert swift is not None

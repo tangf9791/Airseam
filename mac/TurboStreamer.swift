@@ -89,21 +89,14 @@ final class VirtualDisplayController {
     }
 }
 
-// MARK: - RTP Packetizer (RFC 7798 HEVC & RFC 6184 H.264, PT=96, 90kHz)
+// MARK: - Length-Prefixed Annex-B Access-Unit Builder (TCP_NODELAY)
 
-final class RTPVideoPacketizer {
-    private let maxPayload = 1200
-    private let payloadType: UInt8 = 96
-    private let ssrc: UInt32 = UInt32.random(in: 1...UInt32.max)
-    private var seq: UInt16 = UInt16.random(in: 0...UInt16.max)
-    private var startPTS: Double?
+enum AnnexBAccessUnitBuilder {
+    private static let startCode: [UInt8] = [0x00, 0x00, 0x00, 0x01]
 
-    func reset() {
-        startPTS = nil
-    }
-
-    func packetize(sampleBuffer: CMSampleBuffer, isHEVC: Bool) -> [Data] {
-        var nalus: [Data] = []
+    static func buildFramedAU(sampleBuffer: CMSampleBuffer, isHEVC: Bool) -> Data? {
+        var au = Data()
+        au.reserveCapacity(65536)
 
         var isKeyframe = false
         if let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[CFString: Any]],
@@ -115,10 +108,10 @@ final class RTPVideoPacketizer {
         }
 
         if isKeyframe, let fmt = CMSampleBufferGetFormatDescription(sampleBuffer) {
-            nalus.append(contentsOf: extractParameterSets(from: fmt, isHEVC: isHEVC))
+            appendParameterSets(from: fmt, isHEVC: isHEVC, into: &au)
         }
 
-        guard let block = CMSampleBufferGetDataBuffer(sampleBuffer) else { return [] }
+        guard let block = CMSampleBufferGetDataBuffer(sampleBuffer) else { return nil }
         var totalLen = 0
         var dataPtr: UnsafeMutablePointer<Int8>?
         let status = CMBlockBufferGetDataPointer(
@@ -128,10 +121,11 @@ final class RTPVideoPacketizer {
             totalLengthOut: &totalLen,
             dataPointerOut: &dataPtr
         )
-        guard status == kCMBlockBufferNoErr, let rawPtr = dataPtr, totalLen > 4 else { return [] }
+        guard status == kCMBlockBufferNoErr, let rawPtr = dataPtr, totalLen > 4 else { return nil }
 
         let bytes = UnsafeRawBufferPointer(start: rawPtr, count: totalLen)
         var offset = 0
+        var appended = false
         while offset + 4 <= totalLen {
             let b0 = UInt32(bytes[offset])
             let b1 = UInt32(bytes[offset + 1])
@@ -140,44 +134,31 @@ final class RTPVideoPacketizer {
             let naluLen = Int((b0 << 24) | (b1 << 16) | (b2 << 8) | b3)
             offset += 4
             guard naluLen > 0, offset + naluLen <= totalLen else { break }
-            let slice = Data(bytes: rawPtr.advanced(by: offset), count: naluLen)
-            nalus.append(slice)
+            au.append(contentsOf: startCode)
+            au.append(Data(bytes: rawPtr.advanced(by: offset), count: naluLen))
             offset += naluLen
+            appended = true
         }
 
-        guard !nalus.isEmpty else { return [] }
+        guard appended, !au.isEmpty else { return nil }
 
-        let ptsSec = CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(sampleBuffer))
-        if startPTS == nil || !ptsSec.isFinite {
-            startPTS = ptsSec.isFinite ? ptsSec : 0
-        }
-        let rel = max(0.0, (ptsSec.isFinite ? ptsSec : 0) - (startPTS ?? 0))
-        let rtpTimestamp = UInt32(truncatingIfNeeded: UInt64(rel * 90000.0))
-
-        var packets: [Data] = []
-        packets.reserveCapacity(nalus.count * 2)
-
-        for (idx, nalu) in nalus.enumerated() {
-            let isLastNalu = (idx == nalus.count - 1)
-            if nalu.count <= maxPayload {
-                packets.append(makeRTPPacket(payload: nalu, timestamp: rtpTimestamp, marker: isLastNalu))
-            } else if isHEVC {
-                packets.append(contentsOf: fragmentHEVC(nalu: nalu, timestamp: rtpTimestamp, isLastNalu: isLastNalu))
-            } else {
-                packets.append(contentsOf: fragmentH264(nalu: nalu, timestamp: rtpTimestamp, isLastNalu: isLastNalu))
-            }
-        }
-        return packets
+        var framed = Data(capacity: 4 + au.count)
+        let len = UInt32(au.count)
+        framed.append(UInt8((len >> 24) & 0xFF))
+        framed.append(UInt8((len >> 16) & 0xFF))
+        framed.append(UInt8((len >> 8) & 0xFF))
+        framed.append(UInt8(len & 0xFF))
+        framed.append(au)
+        return framed
     }
 
-    private func extractParameterSets(from fmt: CMFormatDescription, isHEVC: Bool) -> [Data] {
-        var result: [Data] = []
+    private static func appendParameterSets(from fmt: CMFormatDescription, isHEVC: Bool, into out: inout Data) {
         var count = 0
         if isHEVC {
             guard CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(
                 fmt, parameterSetIndex: 0, parameterSetPointerOut: nil,
                 parameterSetSizeOut: nil, parameterSetCountOut: &count, nalUnitHeaderLengthOut: nil
-            ) == noErr else { return [] }
+            ) == noErr else { return }
             for i in 0..<count {
                 var ptr: UnsafePointer<UInt8>?
                 var size = 0
@@ -185,14 +166,15 @@ final class RTPVideoPacketizer {
                     fmt, parameterSetIndex: i, parameterSetPointerOut: &ptr,
                     parameterSetSizeOut: &size, parameterSetCountOut: nil, nalUnitHeaderLengthOut: nil
                 ) == noErr, let p = ptr, size > 0 {
-                    result.append(Data(bytes: p, count: size))
+                    out.append(contentsOf: startCode)
+                    out.append(p, count: size)
                 }
             }
         } else {
             guard CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
                 fmt, parameterSetIndex: 0, parameterSetPointerOut: nil,
                 parameterSetSizeOut: nil, parameterSetCountOut: &count, nalUnitHeaderLengthOut: nil
-            ) == noErr else { return [] }
+            ) == noErr else { return }
             for i in 0..<count {
                 var ptr: UnsafePointer<UInt8>?
                 var size = 0
@@ -200,99 +182,20 @@ final class RTPVideoPacketizer {
                     fmt, parameterSetIndex: i, parameterSetPointerOut: &ptr,
                     parameterSetSizeOut: &size, parameterSetCountOut: nil, nalUnitHeaderLengthOut: nil
                 ) == noErr, let p = ptr, size > 0 {
-                    result.append(Data(bytes: p, count: size))
+                    out.append(contentsOf: startCode)
+                    out.append(p, count: size)
                 }
             }
         }
-        return result
-    }
-
-    private func fragmentHEVC(nalu: Data, timestamp: UInt32, isLastNalu: Bool) -> [Data] {
-        guard nalu.count > 2 else { return [] }
-        let hdr0 = nalu[nalu.startIndex]
-        let hdr1 = nalu[nalu.startIndex + 1]
-        let nalType = (hdr0 >> 1) & 0x3F
-        // PayloadHdr with type 49 (FU)
-        let fuHdr0 = (hdr0 & 0x81) | (49 << 1)
-        let fuHdr1 = hdr1
-        let chunkMax = maxPayload - 3
-        let bodyStart = nalu.startIndex + 2
-        let bodyEnd = nalu.endIndex
-        var offset = bodyStart
-        var out: [Data] = []
-        while offset < bodyEnd {
-            let end = min(offset + chunkMax, bodyEnd)
-            let isFirst = (offset == bodyStart)
-            let isLast = (end == bodyEnd)
-            var fuHeader = nalType
-            if isFirst { fuHeader |= 0x80 }
-            if isLast { fuHeader |= 0x40 }
-            var payload = Data(capacity: 3 + (end - offset))
-            payload.append(fuHdr0)
-            payload.append(fuHdr1)
-            payload.append(fuHeader)
-            payload.append(nalu.subdata(in: offset..<end))
-            out.append(makeRTPPacket(payload: payload, timestamp: timestamp, marker: isLastNalu && isLast))
-            offset = end
-        }
-        return out
-    }
-
-    private func fragmentH264(nalu: Data, timestamp: UInt32, isLastNalu: Bool) -> [Data] {
-        guard nalu.count > 1 else { return [] }
-        let origHeader = nalu[nalu.startIndex]
-        let nri = origHeader & 0xE0
-        let nalType = origHeader & 0x1F
-        let fuIndicator = nri | 28 // FU-A
-        let chunkMax = maxPayload - 2
-        let bodyStart = nalu.startIndex + 1
-        let bodyEnd = nalu.endIndex
-        var offset = bodyStart
-        var out: [Data] = []
-        while offset < bodyEnd {
-            let end = min(offset + chunkMax, bodyEnd)
-            let isFirst = (offset == bodyStart)
-            let isLast = (end == bodyEnd)
-            var fuHeader = nalType
-            if isFirst { fuHeader |= 0x80 }
-            if isLast { fuHeader |= 0x40 }
-            var payload = Data(capacity: 2 + (end - offset))
-            payload.append(fuIndicator)
-            payload.append(fuHeader)
-            payload.append(nalu.subdata(in: offset..<end))
-            out.append(makeRTPPacket(payload: payload, timestamp: timestamp, marker: isLastNalu && isLast))
-            offset = end
-        }
-        return out
-    }
-
-    private func makeRTPPacket(payload: Data, timestamp: UInt32, marker: Bool) -> Data {
-        let s = seq
-        seq = seq &+ 1
-        var pkt = Data(capacity: 12 + payload.count)
-        pkt.append(0x80) // V=2
-        pkt.append((marker ? 0x80 : 0x00) | (payloadType & 0x7F))
-        pkt.append(UInt8((s >> 8) & 0xFF))
-        pkt.append(UInt8(s & 0xFF))
-        pkt.append(UInt8((timestamp >> 24) & 0xFF))
-        pkt.append(UInt8((timestamp >> 16) & 0xFF))
-        pkt.append(UInt8((timestamp >> 8) & 0xFF))
-        pkt.append(UInt8(timestamp & 0xFF))
-        pkt.append(UInt8((ssrc >> 24) & 0xFF))
-        pkt.append(UInt8((ssrc >> 16) & 0xFF))
-        pkt.append(UInt8((ssrc >> 8) & 0xFF))
-        pkt.append(UInt8(ssrc & 0xFF))
-        pkt.append(payload)
-        return pkt
     }
 }
 
-// MARK: - TurboStreamer (ScreenCaptureKit + VTCompressionSession + UDP RTP)
+// MARK: - TurboStreamer (ScreenCaptureKit + Low-Latency VT + Bounded Annex-B TCP)
 
 final class TurboStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
     struct Config {
         var host: String
-        var udpPort: UInt16
+        var udpPort: UInt16 // Dedicated Turbo media port (TCP Annex-B AU)
         var codec: String
         var width: Int
         var height: Int
@@ -309,13 +212,15 @@ final class TurboStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
 
     private let stateLock = NSLock()
     private let captureQueue = DispatchQueue(label: "com.airseam.turbo.capture", qos: .userInteractive)
-    private let udpQueue = DispatchQueue(label: "com.airseam.turbo.udp", qos: .userInteractive)
+    private let netQueue = DispatchQueue(label: "com.airseam.turbo.net", qos: .userInteractive)
     private let virtualDisplay = VirtualDisplayController()
-    private let packetizer = RTPVideoPacketizer()
+    private let maxInFlightFrames = 2
 
     private var stream: SCStream?
     private var encoder: VTCompressionSession?
-    private var udpConn: NWConnection?
+    private var tcpConn: NWConnection?
+    private var tcpReady: Bool = false
+    private var inFlightFrames: Int = 0
     private var activeCodec: String = "hevc"
     private var forceKeyFrameFlag: Bool = false
     private(set) var isRunning: Bool = false
@@ -406,7 +311,6 @@ final class TurboStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
             }
         }
 
-        // Setup VideoToolbox encoder (HEVC preferred, auto-fallback to H.264)
         var actualCodec = config.codec.lowercased() == "h264" ? "h264" : "hevc"
         var session = createEncoder(width: encW, height: encH, fps: fps, bitrateMbps: bitrateMbps, codec: actualCodec)
         if session == nil && actualCodec == "hevc" {
@@ -423,12 +327,46 @@ final class TurboStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
         guard let nwPort = NWEndpoint.Port(rawValue: config.udpPort) else {
             VTCompressionSessionInvalidate(vtSession)
             virtualDisplay.destroy()
-            onError?("bad_port", "Invalid UDP port \(config.udpPort)")
+            onError?("bad_port", "Invalid Turbo port \(config.udpPort)")
             return
         }
 
-        let conn = NWConnection(host: NWEndpoint.Host(config.host), port: nwPort, using: .udp)
-        conn.start(queue: udpQueue)
+        let tcpOpts = NWProtocolTCP.Options()
+        tcpOpts.noDelay = true
+        let params = NWParameters(tls: nil, tcp: tcpOpts)
+        let conn = NWConnection(host: NWEndpoint.Host(config.host), port: nwPort, using: params)
+        conn.stateUpdateHandler = { [weak self, weak conn] state in
+            guard let self = self, let conn = conn else { return }
+            self.stateLock.lock()
+            let isCurrent = (self.tcpConn === conn)
+            self.stateLock.unlock()
+            guard isCurrent else { return }
+            switch state {
+            case .ready:
+                self.stateLock.lock()
+                self.tcpReady = true
+                self.inFlightFrames = 0
+                self.forceKeyFrameFlag = true
+                self.stateLock.unlock()
+                self.onLog?("turbo: TCP media link ready -> \(config.host):\(config.udpPort)")
+            case .failed(let err):
+                self.onLog?("turbo: TCP media link failed: \(err)")
+                self.stop(reason: "tcp_disconnected")
+            case .cancelled:
+                self.stateLock.lock()
+                self.tcpReady = false
+                self.stateLock.unlock()
+            default:
+                break
+            }
+        }
+
+        stateLock.lock()
+        tcpConn = conn
+        tcpReady = false
+        inFlightFrames = 0
+        stateLock.unlock()
+        conn.start(queue: netQueue)
 
         let filter = SCContentFilter(display: targetDisplay, excludingWindows: [])
         let scCfg = SCStreamConfiguration()
@@ -445,6 +383,9 @@ final class TurboStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
             try scStream.addStreamOutput(self, type: .screen, sampleHandlerQueue: captureQueue)
             try await scStream.startCapture()
         } catch {
+            stateLock.lock()
+            if tcpConn === conn { tcpConn = nil; tcpReady = false }
+            stateLock.unlock()
             conn.cancel()
             VTCompressionSessionInvalidate(vtSession)
             virtualDisplay.destroy()
@@ -453,49 +394,56 @@ final class TurboStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
         }
 
         stateLock.lock()
-        packetizer.reset()
         stream = scStream
         encoder = vtSession
-        udpConn = conn
         activeCodec = actualCodec
         activeDisplayID = targetDisplay.displayID
         forceKeyFrameFlag = true
         isRunning = true
         stateLock.unlock()
 
-        onLog?("turbo: streaming \(actualCodec.uppercased()) \(encW)x\(encH)@\(fps) \(bitrateMbps)Mbps -> \(config.host):\(config.udpPort) virtual=\(createdVirtual)")
+        onLog?("turbo: streaming TCP Annex-B \(actualCodec.uppercased()) \(encW)x\(encH)@\(fps) \(bitrateMbps)Mbps -> \(config.host):\(config.udpPort) virtual=\(createdVirtual)")
         onStarted?(actualCodec, encW, encH, fps, createdVirtual)
     }
 
     private func createEncoder(width: Int, height: Int, fps: Int, bitrateMbps: Int, codec: String) -> VTCompressionSession? {
         let isHEVC = (codec == "hevc")
         let codecType: CMVideoCodecType = isHEVC ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264
-        let encoderSpec: [CFString: Any] = [
-            kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder: kCFBooleanTrue as Any,
-        ]
-        var session: VTCompressionSession?
-        let status = VTCompressionSessionCreate(
-            allocator: kCFAllocatorDefault,
-            width: Int32(width),
-            height: Int32(height),
-            codecType: codecType,
-            encoderSpecification: encoderSpec as CFDictionary,
-            imageBufferAttributes: nil,
-            compressedDataAllocator: nil,
-            outputCallback: nil,
-            refcon: nil,
-            compressionSessionOut: &session
-        )
-        guard status == noErr, let vt = session else {
+
+        func makeSession(lowLatencySpec: Bool) -> VTCompressionSession? {
+            var encoderSpec: [CFString: Any] = [
+                kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder: kCFBooleanTrue as Any,
+            ]
+            if lowLatencySpec {
+                encoderSpec[kVTVideoEncoderSpecification_EnableLowLatencyRateControl] = kCFBooleanTrue as Any
+            }
+            var session: VTCompressionSession?
+            let status = VTCompressionSessionCreate(
+                allocator: kCFAllocatorDefault,
+                width: Int32(width),
+                height: Int32(height),
+                codecType: codecType,
+                encoderSpecification: encoderSpec as CFDictionary,
+                imageBufferAttributes: nil,
+                compressedDataAllocator: nil,
+                outputCallback: nil,
+                refcon: nil,
+                compressionSessionOut: &session
+            )
+            return status == noErr ? session : nil
+        }
+
+        guard let vt = makeSession(lowLatencySpec: true) ?? makeSession(lowLatencySpec: false) else {
             return nil
         }
 
         let avgBits = bitrateMbps * 1_000_000
-        let maxBytesPerSec = Double(bitrateMbps) * 125_000.0 * 1.35 // ~1.35x burst ceiling (bytes/sec)
+        let maxBytesPerSec = Double(bitrateMbps) * 125_000.0 * 1.5 // ~1.5x burst ceiling (bytes/sec)
         let dataRateLimits: [NSNumber] = [NSNumber(value: Int(maxBytesPerSec)), NSNumber(value: 1)]
 
         VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
         VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
+        VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_MaxFrameDelayCount, value: NSNumber(value: 1))
         VTSessionSetProperty(
             vt,
             key: kVTCompressionPropertyKey_ProfileLevel,
@@ -503,7 +451,7 @@ final class TurboStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
         )
         VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: avgBits))
         VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_DataRateLimits, value: dataRateLimits as CFArray)
-        VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: NSNumber(value: fps * 2))
+        VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: NSNumber(value: fps * 5))
         VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: NSNumber(value: fps))
         VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_ColorPrimaries, value: kCVImageBufferColorPrimaries_ITU_R_709_2)
         VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_TransferFunction, value: kCVImageBufferTransferFunction_ITU_R_709_2)
@@ -526,13 +474,19 @@ final class TurboStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
 
         stateLock.lock()
         let vt = encoder
-        let conn = udpConn
+        let conn = tcpConn
+        let ready = tcpReady
+        let inFlight = inFlightFrames
         let isHEVC = (activeCodec == "hevc")
         let forceIDR = forceKeyFrameFlag
+        // Bounded backpressure: skip BEFORE encoding so reference chain stays 100% intact
+        // and the TCP send buffer never builds latency!
+        guard ready, inFlight < maxInFlightFrames, let vtSession = vt, let nwConn = conn else {
+            stateLock.unlock()
+            return
+        }
         if forceIDR { forceKeyFrameFlag = false }
         stateLock.unlock()
-
-        guard let vtSession = vt, let nwConn = conn else { return }
 
         let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
         let dur = CMSampleBufferGetDuration(sampleBuffer)
@@ -549,14 +503,29 @@ final class TurboStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
             infoFlagsOut: nil
         ) { [weak self] status, _, encodedSample in
             guard status == noErr, let self = self, let sbuf = encodedSample else { return }
-            let packets = self.packetizer.packetize(sampleBuffer: sbuf, isHEVC: isHEVC)
-            guard !packets.isEmpty else { return }
-            self.udpQueue.async {
-                nwConn.batch {
-                    for pkt in packets {
-                        nwConn.send(content: pkt, completion: .idempotent)
+            guard let framePacket = AnnexBAccessUnitBuilder.buildFramedAU(sampleBuffer: sbuf, isHEVC: isHEVC) else {
+                return
+            }
+            self.stateLock.lock()
+            guard self.tcpConn === nwConn, self.tcpReady else {
+                self.stateLock.unlock()
+                return
+            }
+            self.inFlightFrames += 1
+            self.stateLock.unlock()
+
+            self.netQueue.async {
+                nwConn.send(content: framePacket, completion: .contentProcessed { [weak self] error in
+                    guard let self = self else { return }
+                    self.stateLock.lock()
+                    if self.tcpConn === nwConn && self.inFlightFrames > 0 {
+                        self.inFlightFrames -= 1
                     }
-                }
+                    self.stateLock.unlock()
+                    if let error = error {
+                        self.onLog?("turbo: TCP send error: \(error.localizedDescription)")
+                    }
+                })
             }
         }
     }
@@ -571,10 +540,12 @@ final class TurboStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
         let wasRunning = isRunning
         let sc = stream
         let vt = encoder
-        let conn = udpConn
+        let conn = tcpConn
         stream = nil
         encoder = nil
-        udpConn = nil
+        tcpConn = nil
+        tcpReady = false
+        inFlightFrames = 0
         activeDisplayID = nil
         isRunning = false
         stateLock.unlock()

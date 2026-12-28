@@ -459,6 +459,8 @@ class ReceiverWindow(QWidget):
         self._turbo_active: bool = False
         self._turbo_port: int = 0
         self._turbo_decoder: str = ""
+        self._turbo_mbps: float | None = None
+        self._last_turbo_stats_log: float = 0.0
         self._turbo_buf: str = ""
         self._turbo_pending_virtual: bool | None = None
         self._last_idr_req: float = 0.0
@@ -1381,7 +1383,7 @@ class ReceiverWindow(QWidget):
     def _pick_free_turbo_port(self) -> int:
         base = max(1024, int(self._settings.turbo_port or 24820))
         for p in range(base, min(65535, base + 40)):
-            if can_bind_port(p, "udp"):
+            if can_bind_port(p, "tcp"):
                 return p
         return base
 
@@ -1691,11 +1693,21 @@ class ReceiverWindow(QWidget):
                 fps = evt.get("fps")
                 if isinstance(fps, (int, float)) and fps > 0:
                     self._live_fps = float(fps)
+                mbps = evt.get("mbps")
+                if isinstance(mbps, (int, float)):
+                    self._turbo_mbps = float(mbps)
                 w = int(evt.get("width") or 0)
                 h = int(evt.get("height") or 0)
                 if w > 1 and h > 1 and self._stream_size != (w, h):
                     self._stream_size = (w, h)
                     self._apply_video_layout()
+                now = time.monotonic()
+                if now - self._last_turbo_stats_log >= 15.0:
+                    self._last_turbo_stats_log = now
+                    log(
+                        f"turbo telemetry: fps={float(fps or 0):.1f} "
+                        f"size={w}x{h} mbps={float(mbps or 0):.1f} dec={self._turbo_decoder}"
+                    )
             elif etype == "decoder_fallback":
                 self._turbo_decoder = str(evt.get("decoder") or "sw")
                 log(f"turbo: decoder fallback -> {self._turbo_decoder} ({evt.get('reason', '')})")
@@ -2704,12 +2716,13 @@ class ReceiverWindow(QWidget):
                 else ("Auto" if s.video_size == "auto" else s.video_size)
             )
             fps_txt = f" · {self._live_fps:.0f}fps" if self._live_fps is not None else ""
+            mbps_txt = f" · {self._turbo_mbps:.1f}Mbps" if self._turbo_mbps is not None else ""
             rtt_txt = f" · {self._link_rtt_ms:.0f}ms" if self._link_rtt_ms is not None else ""
             ctrl = tr(
                 f" · Mac控制中({self._settings.link_toggle_key})",
                 f" · Mac Control({self._settings.link_toggle_key})",
             ) if self._mac_input_active else ""
-            self._overlay.set_text(f"⚡ Turbo · {size}{fps_txt}{rtt_txt}{ctrl}")
+            self._overlay.set_text(f"⚡ Turbo · {size}{fps_txt}{mbps_txt}{rtt_txt}{ctrl}")
             self._overlay.place(self._target_screen())
             if not self._overlay.isVisible():
                 self._overlay.show()
