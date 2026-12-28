@@ -42,6 +42,9 @@ final class AirseamCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
     private var useBackupHost = false
     private var reconnectWork: DispatchWorkItem?
     private var isConnected = false
+    private var isHandshaked = false
+    private var lastServerRxAt: CFAbsoluteTime = 0
+    private var lastConnectAttemptAt: CFAbsoluteTime = 0
     private var lastRttMs: Int?
     private var lastErrorText: String = ""
     private var activeTargetHost: String = ""
@@ -62,6 +65,9 @@ final class AirseamCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
 
     private var pasteboardTimer: Timer?
     private var axPollTimer: Timer?
+    private var heartbeatTimer: Timer?
+    private var pathMonitor: NWPathMonitor?
+    private var wakeObserver: NSObjectProtocol?
     private var lastReportedAxTrusted: Bool = AXIsProcessTrusted()
     private var hasAlertedAxInvalid = false
     private var pressedKeycodes: Set<CGKeyCode> = []
@@ -99,13 +105,15 @@ final class AirseamCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
         try? "".write(toFile: logPath, atomically: true, encoding: .utf8)
         loadConfig()
         parseCliArgs()
-        writeLog("launched v3.2.0 lang=\(isZh ? "zh" : "en") host=\(config.host) backup=\(config.backupHost ?? "") port=\(config.port) tokenLen=\(config.token.count)")
+        writeLog("launched v3.2.1 lang=\(isZh ? "zh" : "en") host=\(config.host) backup=\(config.backupHost ?? "") port=\(config.port) tokenLen=\(config.token.count)")
         setupStatusBar()
         let trusted = promptAccessibilityIfNeeded(prompt: true)
         lastReportedAxTrusted = trusted
         writeLog("accessibility trusted=\(trusted)")
         startClipboardWatcher()
         startAccessibilityWatcher()
+        startHeartbeatWatcher()
+        startNetworkAndWakeWatchers()
         startBonjourBrowser()
         startAirPlayBrowser()
 
@@ -141,6 +149,13 @@ final class AirseamCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
     func applicationWillTerminate(_ notification: Notification) {
         pasteboardTimer?.invalidate()
         axPollTimer?.invalidate()
+        heartbeatTimer?.invalidate()
+        if let obs = wakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(obs)
+            wakeObserver = nil
+        }
+        pathMonitor?.cancel()
+        pathMonitor = nil
         releaseAllInputs()
         airplayBrowser?.cancel()
         browser?.cancel()
@@ -297,14 +312,20 @@ final class AirseamCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
                     self.config.backupHost = first.host
                     self.config.port = first.port
                     changed = true
-                } else if !self.isConnected && !self.config.token.isEmpty && targetIP != self.config.host {
+                } else if !self.isHandshaked && !self.config.token.isEmpty && targetIP != self.config.host {
                     self.config.host = targetIP
                     self.config.backupHost = first.host
                     changed = true
                 }
                 if changed {
                     self.saveConfig()
-                    if !self.config.token.isEmpty && !self.isConnected {
+                    if !self.config.token.isEmpty && !self.isHandshaked {
+                        self.connectNext()
+                    }
+                } else if !self.config.token.isEmpty && !self.isHandshaked {
+                    let now = CFAbsoluteTimeGetCurrent()
+                    if now - self.lastConnectAttemptAt >= 1.5 {
+                        self.writeLog("bonjour saw host while unhandshaked, reconnecting to \(targetIP)")
                         self.connectNext()
                     }
                 }
@@ -412,6 +433,7 @@ final class AirseamCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
         reconnectWork?.cancel()
         connection?.cancel()
         isConnected = false
+        isHandshaked = false
         lastErrorText = ""
         activeTargetHost = ""
         releaseAllInputs()
@@ -627,7 +649,7 @@ final class AirseamCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
                 ? self.t("辅助功能权限：已授权 ✓", "Accessibility: Granted ✓")
                 : self.t("⚠ 辅助功能未生效（若已勾选请点「-」移除再重加）", "⚠ Accessibility Inactive (remove '-' and re-add)")
             self.updateDetailText()
-            if self.isConnected {
+            if self.isConnected && self.isHandshaked {
                 let rttText = self.lastRttMs.map { " · \($0)ms" } ?? ""
                 self.statusItem.button?.title = trusted ? "Airseam ✓" : "Airseam ⚠"
                 self.statusMenuItem.title = trusted
@@ -656,6 +678,10 @@ final class AirseamCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
         reconnectWork?.cancel()
         connection?.cancel()
         recvBuffer.removeAll(keepingCapacity: false)
+        isConnected = false
+        isHandshaked = false
+        lastConnectAttemptAt = CFAbsoluteTimeGetCurrent()
+        lastServerRxAt = 0
 
         let targetHost: String
         if useBackupHost, let b = config.backupHost, !b.isEmpty {
@@ -687,6 +713,8 @@ final class AirseamCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
             case .ready:
                 self.reconnectWork?.cancel()
                 self.isConnected = true
+                self.isHandshaked = false
+                self.lastServerRxAt = CFAbsoluteTimeGetCurrent()
                 self.lastErrorText = ""
                 self.writeLog("state=ready (\(targetHost))")
                 self.sendHello()
@@ -694,6 +722,7 @@ final class AirseamCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
                 self.receiveLoop(conn)
             case .waiting(let err):
                 self.isConnected = false
+                self.isHandshaked = false
                 self.lastErrorText = self.t(
                     "等待网络/权限：\(err.localizedDescription)",
                     "Waiting for network/permission: \(err.localizedDescription)"
@@ -705,6 +734,7 @@ final class AirseamCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
                 self.scheduleReconnect(delay: 6.0)
             case .failed(let err):
                 self.isConnected = false
+                self.isHandshaked = false
                 self.lastErrorText = self.t(
                     "连接失败：\(err.localizedDescription)",
                     "Connection failed: \(err.localizedDescription)"
@@ -715,6 +745,7 @@ final class AirseamCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
                 self.scheduleReconnect(delay: 2.0)
             case .cancelled:
                 self.isConnected = false
+                self.isHandshaked = false
                 self.writeLog("state=cancelled (\(targetHost))")
                 DispatchQueue.main.async { self.releaseAllInputs() }
                 self.updateStatusUI()
@@ -780,6 +811,7 @@ final class AirseamCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
             }
             if isComplete || error != nil {
                 self.isConnected = false
+                self.isHandshaked = false
                 DispatchQueue.main.async { self.releaseAllInputs() }
                 self.updateStatusUI()
                 self.scheduleReconnect()
@@ -795,15 +827,28 @@ final class AirseamCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
               let type = obj["type"] as? String else {
             return nil
         }
+        lastServerRxAt = CFAbsoluteTimeGetCurrent()
         switch type {
         case "welcome":
             writeLog("handshake welcome ok")
+            isHandshaked = true
             lastErrorText = ""
             updateStatusUI()
             sendAirPlayScan()
             if !AXIsProcessTrusted() {
                 DispatchQueue.main.async { self.promptReauthorizeAccessibilityIfNeeded() }
             }
+            return nil
+        case "bye":
+            writeLog("server sent bye, reconnecting")
+            let old = connection
+            connection = nil
+            old?.cancel()
+            isConnected = false
+            isHandshaked = false
+            DispatchQueue.main.async { self.releaseAllInputs() }
+            updateStatusUI()
+            scheduleReconnect(delay: 1.5)
             return nil
         case "error":
             let reason = (obj["reason"] as? String) ?? "unknown"
@@ -812,6 +857,7 @@ final class AirseamCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
                 ? t("配对口令不匹配（点「配对 / 修改 Windows 连接」重输 6 位口令）", "Invalid pairing code (open Pair / Edit Windows Host)")
                 : t("服务端拒绝：\(reason)", "Server rejected: \(reason)")
             isConnected = false
+            isHandshaked = false
             updateStatusUI()
             return nil
         case "ping":
@@ -881,6 +927,55 @@ final class AirseamCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
                 self.updateStatusUI()
             }
         }
+    }
+
+    private func startHeartbeatWatcher() {
+        heartbeatTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+            guard let self = self else { return }
+            self.netQueue.async {
+                guard !self.config.token.isEmpty, self.config.host != "127.0.0.1", self.isConnected else {
+                    return
+                }
+                let elapsed = CFAbsoluteTimeGetCurrent() - self.lastServerRxAt
+                if !self.isHandshaked && elapsed > 4.0 {
+                    self.writeLog("handshake timeout (>\(Int(elapsed))s), reconnecting")
+                    DispatchQueue.main.async { self.releaseAllInputs() }
+                    self.connectNext()
+                } else if self.isHandshaked && elapsed > 9.0 {
+                    self.writeLog("heartbeat timeout (>\(Int(elapsed))s), reconnecting")
+                    DispatchQueue.main.async { self.releaseAllInputs() }
+                    self.connectNext()
+                }
+            }
+        }
+    }
+
+    private func startNetworkAndWakeWatchers() {
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self = self else { return }
+            self.writeLog("system did wake, reconnecting")
+            self.netQueue.async {
+                guard !self.config.token.isEmpty, self.config.host != "127.0.0.1" else { return }
+                self.connectNext()
+            }
+        }
+        let monitor = NWPathMonitor()
+        pathMonitor = monitor
+        monitor.pathUpdateHandler = { [weak self] path in
+            guard let self = self else { return }
+            if path.status == .satisfied && !self.config.token.isEmpty && self.config.host != "127.0.0.1" && !self.isHandshaked {
+                let now = CFAbsoluteTimeGetCurrent()
+                if now - self.lastConnectAttemptAt >= 1.5 {
+                    self.writeLog("network path satisfied while unhandshaked, reconnecting")
+                    self.connectNext()
+                }
+            }
+        }
+        monitor.start(queue: netQueue)
     }
 
     private func promptReauthorizeAccessibilityIfNeeded() {

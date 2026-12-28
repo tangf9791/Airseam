@@ -1,5 +1,13 @@
 # 更新日志
 
+## v3.2.1
+
+- **「刷新广播 / 修复」真正一键到位（消除 `FlClash` IPv6 竞态秒崩）**：将禁用虚拟 TUN（`FlClash` / `Mihomo` / `Meta Tunnel` / `Wintun`）IPv6 的逻辑提前到 `sc.exe start "Bonjour Service"` 之前执行，并将首次健康观测等待延长至 3.2 秒（保留兜底重试），修复需连点 2~3 次才能稳定启动的问题；修复提示补充「建议在 FlClash 设置关闭 TUN IPv6 防重启复发」
+- **修复重启后 Mac 菜单栏仍显示“已连接”但 `F4` 失效（僵死 TCP + 无心跳）**：
+  - Windows `airseam_link.py`：`_accept_loop()` 改为每连接独立守护线程并启用 `SO_KEEPALIVE`，杜绝半开连接阻塞新重连；`_ping_loop()` 新增 `10s` 心跳超时自动剔除僵死连接；`stop()` 关闭前发送 `{"type":"bye"}` 并静默退出期的 `[WinError 10038]` 日志
+  - macOS `Airseam Companion`：新增 `isHandshaked` 握手状态机（仅收到 `welcome` 才显示 `Airseam ✓`）、`4s` 握手超时 / `9s` 心跳看门狗、`NSWorkspace.didWakeNotification` 唤醒重连、`NWPathMonitor` 网络恢复重连与 `bye` 优雅断开重连，并在未握手时即使 IP 未变也允许 Bonjour 发现触发重连
+- **修复 macOS 15+ 反向 AirPlay 可见性扫描始终为空（`airplay_scan=[]`）**：在 `ci.yml`、`release.yml` 及 `mac/setup-companion.sh` 的 `Info.plist` `NSBonjourServices` 中补齐 `_airplay._tcp`
+
 ## v3.2.0
 
 - **品牌升级更名为 `Airseam` + 开源协议规范切换为 `GNU GPL v3.0`**：避让同名项目 `airflow.app`，并与内置 `UxPlay` / `PyQt6` 依赖协议完全对齐；Windows（`%APPDATA%\Airflow\config.json`）与 macOS（`~/.config/airflow-companion.json`）历史配置均支持首次启动无感自动迁移

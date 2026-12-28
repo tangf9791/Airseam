@@ -88,7 +88,7 @@ from win32_hooks import (
 )
 from win32_hooks import set_prevent_sleep as _win32_set_prevent_sleep
 
-APP_VERSION = "3.2.0"
+APP_VERSION = "3.2.1"
 LOG_FILE = Path(tempfile.gettempdir()) / "Airseam.log"
 _MAX_LOG_BYTES = 2 * 1024 * 1024
 
@@ -947,8 +947,8 @@ class ReceiverWindow(QWidget):
                     parts_en: list[str] = []
                     if disabled:
                         names_str = ", ".join(str(x) for x in disabled)
-                        parts_zh.append(f"已关闭 {names_str} IPv6")
-                        parts_en.append(f"disabled IPv6 on {names_str}")
+                        parts_zh.append(f"已关闭 {names_str} IPv6；建议在 FlClash 设置中关闭 TUN IPv6 防重启复发")
+                        parts_en.append(f"disabled IPv6 on {names_str}; disable TUN IPv6 in FlClash settings to prevent recurrence")
                     if pinned:
                         parts_zh.append("已将 mDNS 组播锁定到物理网卡")
                         parts_en.append("pinned mDNS multicast route to LAN")

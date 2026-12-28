@@ -45,6 +45,7 @@ class AirseamLinkServer(QObject):
         self._token: str = ""
         self._peer_label: str = ""
         self._connected: bool = False
+        self._last_rx_time: float = 0.0
         self._peer_ax_trusted: bool = True
         self._peer_airplay_names: list[str] | None = None
         self._last_move_ts: float = 0.0
@@ -170,6 +171,11 @@ class AirseamLinkServer(QObject):
             self._srv_sock = None
             cli = self._client_sock
             self._client_sock = None
+        if cli is not None:
+            try:
+                cli.sendall(encode_msg({"type": "bye"}))
+            except OSError:
+                pass
         for sock in (cli, srv):
             if sock is not None:
                 try:
@@ -326,8 +332,16 @@ class AirseamLinkServer(QObject):
 
     def _ping_loop(self) -> None:
         while not self._stop_event.wait(3.0):
-            if self._connected:
-                self._enqueue({"type": "ping", "ts": time.monotonic()})
+            if not self._connected:
+                continue
+            with self._lock:
+                cli = self._client_sock
+                last_rx = self._last_rx_time
+            if cli is not None and last_rx > 0 and (time.monotonic() - last_rx) > 10.0:
+                self._log_fn("airseam link: heartbeat timeout (>10s), dropping stale client")
+                self._drop_client(cli)
+                continue
+            self._enqueue({"type": "ping", "ts": time.monotonic()})
 
     def _drop_client(self, sock: socket.socket) -> None:
         with self._delta_lock:
@@ -336,6 +350,7 @@ class AirseamLinkServer(QObject):
         with self._lock:
             if self._client_sock is sock:
                 self._client_sock = None
+                self._last_rx_time = 0.0
                 self._set_connected(False, "")
         try:
             sock.close()
@@ -355,6 +370,7 @@ class AirseamLinkServer(QObject):
                 break
             try:
                 conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                conn.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
                 if hasattr(socket, "IP_TOS"):
                     try:
                         conn.setsockopt(socket.IPPROTO_IP, socket.IP_TOS, 0x10)
@@ -364,7 +380,12 @@ class AirseamLinkServer(QObject):
             except OSError:
                 conn.close()
                 continue
-            self._handle_client(conn, addr[0])
+            threading.Thread(
+                target=self._handle_client,
+                args=(conn, addr[0]),
+                daemon=True,
+                name="airseam-link-client",
+            ).start()
 
     def _handle_client(self, conn: socket.socket, peer_ip: str) -> None:
         self._log_fn(f"airseam link: accepted TCP from {peer_ip}")
@@ -372,6 +393,7 @@ class AirseamLinkServer(QObject):
         with self._lock:
             old = self._client_sock
             self._client_sock = conn
+            self._last_rx_time = time.monotonic()
         if old is not None:
             try:
                 old.shutdown(socket.SHUT_RDWR)
@@ -397,7 +419,10 @@ class AirseamLinkServer(QObject):
                 except socket.timeout:
                     continue
                 except OSError as exc:
-                    self._log_fn(f"airseam link: recv error from {peer_ip}: {exc}")
+                    with self._lock:
+                        is_current = (self._client_sock is conn)
+                    if not self._stop_event.is_set() and is_current:
+                        self._log_fn(f"airseam link: recv error from {peer_ip}: {exc}")
                     break
                 if not chunk:
                     break
@@ -409,6 +434,9 @@ class AirseamLinkServer(QObject):
                     msg = decode_msg(line)
                     if msg is None:
                         continue
+                    with self._lock:
+                        if self._client_sock is conn:
+                            self._last_rx_time = time.monotonic()
                     mtype = msg.get("type")
                     if mtype == "hello":
                         tok = str(msg.get("token") or "").strip()

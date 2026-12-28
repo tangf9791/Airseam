@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version (without leading v, e.g. 3.2.0)"
+        description: "Release version (without leading v, e.g. 3.2.1)"
         required: true
-        default: "3.2.0"
+        default: "3.2.1"
 
 permissions:
   contents: write
@@ -77,6 +77,7 @@ jobs:
             <key>NSBonjourServices</key>
             <array>
               <string>_airseam-link._tcp</string>
+              <string>_airplay._tcp</string>
             </array>
             <key>NSLocalNetworkUsageDescription</key>
             <string>Airseam Companion needs local network access to discover and connect to Airseam on your Windows PC.</string>

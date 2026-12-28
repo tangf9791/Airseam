@@ -775,7 +775,7 @@ def test_mac_companion_v300_autodiscovery_and_guards():
     sh = runtime_ops.mac_asset_text("setup-companion.sh")
     assert sh is not None
     assert "NSBonjourServices" in sh
-    assert "3.2.0" in sh
+    assert "3.2.1" in sh
 
 
 def test_runtime_ops_onedir_and_mdns_helpers(tmp_path, monkeypatch):
@@ -791,7 +791,7 @@ def test_runtime_ops_onedir_and_mdns_helpers(tmp_path, monkeypatch):
     monkeypatch.setattr(sys, "frozen", True, raising=False)
     monkeypatch.setattr(sys, "executable", str(app_dir / "Airseam.exe"), raising=False)
     monkeypatch.setattr(sys, "_MEIPASS", str(internal), raising=False)
-    assert runtime_ops.ensure_uxplay_runtime("3.2.0") == ux_exe
+    assert runtime_ops.ensure_uxplay_runtime("3.2.1") == ux_exe
     assert runtime_ops.resolve_uxplay() == ux_exe
 
 
@@ -1018,7 +1018,7 @@ def test_swift_v310_bilingual_and_guards():
     swift = runtime_ops.mac_asset_text("AirseamCompanion.swift")
     assert swift is not None
     assert "Locale.preferredLanguages" in swift
-    assert "launched v3.2.0" in swift
+    assert "launched v3.2.1" in swift
     assert "release_all" in swift
     assert "releaseAllInputs" in swift
     assert "axTrusted" in swift
@@ -1384,6 +1384,85 @@ def test_1088_hevc_args_legacy_migration_and_gpl_license():
     lic = (ROOT / "LICENSE").read_text(encoding="utf-8", errors="ignore")
     assert "GNU GENERAL PUBLIC LICENSE" in lic
     assert "Version 3" in lic
+
+
+def test_repair_bonjour_disables_tun_ipv6_proactively_before_start():
+    ps_repair = runtime_ops._REPAIR_BONJOUR_PS
+    disable_pos = ps_repair.index("Disable-NetAdapterBinding")
+    start_pos = ps_repair.index('sc.exe start "Bonjour Service"')
+    assert disable_pos < start_pos
+    assert "Start-Sleep -Milliseconds 3200" in ps_repair
+
+
+def test_airseam_link_concurrent_reconnect_replaces_stale_client():
+    app = _qapp()
+    srv = airseam_link.AirseamLinkServer()
+    ok, _ = srv.start(port=0, token="654321")
+    assert ok
+
+    stale = socket.create_connection(("127.0.0.1", srv.port), timeout=3.0)
+    fresh = None
+    try:
+        stale.settimeout(3.0)
+        stale.sendall(link_protocol.encode_msg({
+            "type": "hello", "version": 1, "token": "654321", "deviceName": "StaleMac",
+        }))
+        stale_f = stale.makefile("rb")
+        assert link_protocol.decode_msg(stale_f.readline())["type"] == "welcome"
+        deadline = time.monotonic() + 2.0
+        while "StaleMac" not in srv.peer_label and time.monotonic() < deadline:
+            app.processEvents()
+            time.sleep(0.02)
+        assert "StaleMac" in srv.peer_label
+
+        # Second client connects while stale client stays open & silent (must not block accept loop)
+        fresh = socket.create_connection(("127.0.0.1", srv.port), timeout=3.0)
+        fresh.settimeout(3.0)
+        fresh.sendall(link_protocol.encode_msg({
+            "type": "hello", "version": 1, "token": "654321", "deviceName": "FreshMac",
+        }))
+        fresh_f = fresh.makefile("rb")
+        assert link_protocol.decode_msg(fresh_f.readline())["type"] == "welcome"
+        deadline = time.monotonic() + 2.0
+        while "FreshMac" not in srv.peer_label and time.monotonic() < deadline:
+            app.processEvents()
+            time.sleep(0.02)
+        assert srv.is_connected is True
+        assert "FreshMac" in srv.peer_label
+        # stop() sends best-effort bye before closing
+        srv.stop()
+        line = fresh_f.readline()
+        if line:
+            msg = link_protocol.decode_msg(line)
+            assert msg is not None and msg["type"] == "bye"
+    finally:
+        stale.close()
+        if fresh is not None:
+            fresh.close()
+        srv.stop()
+
+
+def test_swift_v321_heartbeat_watchdog_wake_and_airplay_plist():
+    swift = runtime_ops.mac_asset_text("AirseamCompanion.swift")
+    assert swift is not None
+    assert "isHandshaked" in swift
+    assert "startHeartbeatWatcher" in swift
+    assert "startNetworkAndWakeWatchers" in swift
+    assert "NSWorkspace.didWakeNotification" in swift
+    assert "NWPathMonitor" in swift
+    assert 'case "bye":' in swift
+    assert "self.isConnected && self.isHandshaked" in swift
+    assert "heartbeat timeout" in swift
+
+    for rel in (
+        ".github/workflows/ci.yml",
+        ".github/workflows/release.yml",
+        "mac/setup-companion.sh",
+    ):
+        txt = (ROOT / rel).read_text(encoding="utf-8")
+        assert "_airplay._tcp" in txt, f"Missing _airplay._tcp in {rel}"
+        assert "_airseam-link._tcp" in txt, f"Missing _airseam-link._tcp in {rel}"
+
 
 
 

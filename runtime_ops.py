@@ -241,6 +241,17 @@ function Get-BonjourStatus {
 }
 net stop "Bonjour Service" /y | Out-Null
 taskkill /IM mDNSResponder.exe /F | Out-Null
+$disabled = @()
+$tunAdapters = Get-NetAdapter | Where-Object {
+    $_.Status -eq 'Up' -and (($_.Name + ' ' + $_.InterfaceDescription) -match 'clash|mihomo|meta tunnel|wintun')
+}
+foreach ($a in $tunAdapters) {
+    $b = Get-NetAdapterBinding -Name $a.Name -ComponentID ms_tcpip6
+    if ($b -and $b.Enabled) {
+        Disable-NetAdapterBinding -Name $a.Name -ComponentID ms_tcpip6 -Confirm:$false | Out-Null
+        $disabled += $a.Name
+    }
+}
 $pinnedMdns = $false
 $lanAdapter = ''
 $lanIfIndex = $null
@@ -286,22 +297,23 @@ if ($lanIfIndex) {
 }
 Start-Sleep -Milliseconds 300
 sc.exe start "Bonjour Service" | Out-Null
-Start-Sleep -Milliseconds 2500
+Start-Sleep -Milliseconds 3200
 $info = Get-BonjourStatus
 $crashed1067 = ($info.state -ne 'RUNNING' -and $info.exit_code -eq 1067)
-$disabled = @()
 if ($info.state -ne 'RUNNING') {
     $adapters = Get-NetAdapter | Where-Object {
         $_.Status -eq 'Up' -and (($_.Name + ' ' + $_.InterfaceDescription) -match 'clash|mihomo|meta tunnel|wintun')
     }
+    $newlyDisabled = @()
     foreach ($a in $adapters) {
         $b = Get-NetAdapterBinding -Name $a.Name -ComponentID ms_tcpip6
         if ($b -and $b.Enabled) {
             Disable-NetAdapterBinding -Name $a.Name -ComponentID ms_tcpip6 -Confirm:$false | Out-Null
             $disabled += $a.Name
+            $newlyDisabled += $a.Name
         }
     }
-    if ($disabled.Count -gt 0) {
+    if ($newlyDisabled.Count -gt 0 -or $disabled.Count -gt 0) {
         Start-Sleep -Milliseconds 500
         taskkill /IM mDNSResponder.exe /F | Out-Null
         sc.exe start "Bonjour Service" | Out-Null
