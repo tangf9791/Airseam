@@ -1475,8 +1475,9 @@ def test_turbo_pipeline_desc_builder():
     assert "d3d11videosink name=sink sync=false qos=false async=false enable-last-sample=false enable-navigation-events=false" in hevc_hw
 
     h264_d12, dec2 = turbo_receiver.build_turbo_pipeline_desc(24825, "h264", "d3d12videosink", True, 5)
-    assert dec2 == "d3d12h264dec"
+    assert dec2 == "avdec_h264(0-lag)"
     assert "video/x-h264,stream-format=byte-stream,alignment=au" in h264_d12
+    assert "avdec_h264 name=dec max-threads=1 ! d3d11upload ! d3d11colorconvert !" in h264_d12
     assert "h264parse config-interval=-1" in h264_d12
 
     hevc_sw, dec3 = turbo_receiver.build_turbo_pipeline_desc(24820, "hevc", "auto", False, 20)
@@ -1589,7 +1590,7 @@ def test_turbo_config_validation_and_settings_dialog():
         turbo_virtual_display=True,
     )
     config._sanitize(s)
-    assert s.turbo_codec == "hevc"
+    assert s.turbo_codec == "h264"
     assert s.turbo_bitrate_mbps == 20
     assert s.turbo_jitter_ms == 12
     assert s.turbo_fps == 60
@@ -1658,7 +1659,10 @@ def test_swift_v400_turbo_streamer_and_ci_frameworks():
     assert "AllowFrameReordering" in turbo
     assert "EnableLowLatencyRateControl" in turbo
     assert "MaxFrameDelayCount" in turbo
-    assert "inFlightFrames" in turbo
+    assert "kVTProfileLevel_H264_Baseline_AutoLevel" in turbo
+    assert "trailingFlushWork" in turbo
+    assert "pendingEncodes" in turbo
+    assert "inFlightSends" in turbo
     assert "NWProtocolTCP.Options" in turbo
     assert "AnnexBAccessUnitBuilder" in turbo
     assert "DataRateLimits" in turbo

@@ -10,6 +10,7 @@ into `appsrc ! h265parse/h264parse ! d3d11*dec ! d3d11videosink`.
 from __future__ import annotations
 
 import argparse
+from collections import deque
 import ctypes
 import json
 import os
@@ -74,29 +75,30 @@ def build_turbo_pipeline_desc(
         media_caps = "video/x-h264,stream-format=byte-stream,alignment=au"
         parser = "h264parse config-interval=-1"
         if hw_decode:
-            dec = "d3d12h264dec" if sink == "d3d12videosink" else "d3d11h264dec"
-            dec_props = " discard-corrupted-frames=true" if dec == "d3d11h264dec" else ""
-            conv = ""
+            # Zero-frame-lag H.264 path: avdec_h264 (max-threads=1) flushes every frame
+            # immediately (~4.7ms at 2560x1440) and uploads straight to GPU via d3d11upload.
+            # Async GPU decoders (d3d11h264dec/d3d12h264dec) hold 1 full frame on idle!
+            dec = "avdec_h264(0-lag)"
+            sink = "d3d11videosink"
+            chain = "avdec_h264 name=dec max-threads=1 ! d3d11upload ! d3d11colorconvert ! "
         else:
             dec = "avdec_h264"
-            dec_props = ""
-            conv = "videoconvert ! "
+            chain = "avdec_h264 name=dec max-threads=1 ! videoconvert ! "
     else:
         media_caps = "video/x-h265,stream-format=byte-stream,alignment=au"
         parser = "h265parse config-interval=-1"
         if hw_decode:
             dec = "d3d12h265dec" if sink == "d3d12videosink" else "d3d11h265dec"
             dec_props = " discard-corrupted-frames=true" if dec == "d3d11h265dec" else ""
-            conv = ""
+            chain = f"{dec} name=dec{dec_props} ! "
         else:
             dec = "avdec_h265"
-            dec_props = ""
-            conv = "videoconvert ! "
+            chain = "avdec_h265 name=dec ! videoconvert ! "
 
     desc = (
         f"appsrc name=src is-live=true format=time do-timestamp=true stream-type=stream "
         f'block=false max-bytes=0 caps="{media_caps}" '
-        f"! {parser} ! {dec} name=dec{dec_props} ! {conv}"
+        f"! {parser} ! {chain}"
         f"{sink} name=sink sync=false qos=false async=false "
         f"enable-last-sample=false enable-navigation-events=false force-aspect-ratio=false"
     )
@@ -326,11 +328,14 @@ def run_turbo_worker(argv: list[str] | None = None) -> int:
         "sink": None,
         "frame_count": 0,
         "rx_bytes": 0,
+        "dec_ms_sum": 0.0,
+        "dec_ms_count": 0,
         "seen_frame": False,
         "first_emitted": False,
         "width": 0,
         "height": 0,
     }
+    push_times: deque[float] = deque(maxlen=32)
     callbacks_keepalive: list[_PAD_PROBE_CB] = []
 
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -402,6 +407,8 @@ def run_turbo_worker(argv: list[str] | None = None) -> int:
                     if not gbuf:
                         continue
                     gst.gst_buffer_fill(gbuf, 0, payload, frame_len)
+                    with state_lock:
+                        push_times.append(time.perf_counter())
                     # gst_app_src_push_buffer takes ownership of gbuf (transfer-full).
                     gstapp.gst_app_src_push_buffer(src_ptr, gbuf)
             finally:
@@ -442,10 +449,16 @@ def run_turbo_worker(argv: list[str] | None = None) -> int:
 
         def _buffer_probe(pad, _info_ptr, _user):
             try:
+                now_pc = time.perf_counter()
                 with state_lock:
                     shared["frame_count"] += 1
                     shared["seen_frame"] = True
                     need_dims = (shared["width"] == 0 or shared["height"] == 0)
+                    if push_times:
+                        dt_ms = (now_pc - push_times.popleft()) * 1000.0
+                        if 0.0 <= dt_ms <= 5000.0:
+                            shared["dec_ms_sum"] += dt_ms
+                            shared["dec_ms_count"] += 1
                 if need_dims:
                     caps = gst.gst_pad_get_current_caps(pad)
                     if caps:
@@ -577,6 +590,12 @@ def run_turbo_worker(argv: list[str] | None = None) -> int:
                 dt = max(0.001, now - last_stats)
                 fps = (fc - last_frames) / dt
                 mbps = ((rb - last_rx_bytes) * 8.0) / (dt * 1_000_000.0)
+                with state_lock:
+                    dms = shared["dec_ms_sum"]
+                    dcnt = shared["dec_ms_count"]
+                    shared["dec_ms_sum"] = 0.0
+                    shared["dec_ms_count"] = 0
+                avg_dec_ms = (dms / dcnt) if dcnt > 0 else 0.0
                 last_stats = now
                 last_frames = fc
                 last_rx_bytes = rb
@@ -587,6 +606,7 @@ def run_turbo_worker(argv: list[str] | None = None) -> int:
                         "width": w,
                         "height": h,
                         "mbps": round(mbps, 2),
+                        "dec_ms": round(avg_dec_ms, 1),
                     })
     finally:
         stop_event.set()

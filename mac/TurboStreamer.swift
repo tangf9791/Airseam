@@ -214,14 +214,18 @@ final class TurboStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
     private let captureQueue = DispatchQueue(label: "com.airseam.turbo.capture", qos: .userInteractive)
     private let netQueue = DispatchQueue(label: "com.airseam.turbo.net", qos: .userInteractive)
     private let virtualDisplay = VirtualDisplayController()
-    private let maxInFlightFrames = 2
+    private let maxPendingEncodes = 2
+    private let maxInFlightSends = 4
 
     private var stream: SCStream?
     private var encoder: VTCompressionSession?
     private var tcpConn: NWConnection?
     private var tcpReady: Bool = false
-    private var inFlightFrames: Int = 0
-    private var activeCodec: String = "hevc"
+    private var pendingEncodes: Int = 0
+    private var inFlightSends: Int = 0
+    private var lastPixelBuffer: CVPixelBuffer?
+    private var trailingFlushWork: DispatchWorkItem?
+    private var activeCodec: String = "h264"
     private var forceKeyFrameFlag: Bool = false
     private(set) var isRunning: Bool = false
     private(set) var activeDisplayID: CGDirectDisplayID?
@@ -345,7 +349,8 @@ final class TurboStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
             case .ready:
                 self.stateLock.lock()
                 self.tcpReady = true
-                self.inFlightFrames = 0
+                self.pendingEncodes = 0
+                self.inFlightSends = 0
                 self.forceKeyFrameFlag = true
                 self.stateLock.unlock()
                 self.onLog?("turbo: TCP media link ready -> \(config.host):\(config.udpPort)")
@@ -364,7 +369,8 @@ final class TurboStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
         stateLock.lock()
         tcpConn = conn
         tcpReady = false
-        inFlightFrames = 0
+        pendingEncodes = 0
+        inFlightSends = 0
         stateLock.unlock()
         conn.start(queue: netQueue)
 
@@ -374,7 +380,8 @@ final class TurboStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
         scCfg.height = encH
         scCfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(fps))
         scCfg.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
-        scCfg.queueDepth = 3
+        scCfg.queueDepth = 4
+        scCfg.capturesAudio = false
         scCfg.showsCursor = true // Essential: Windows hides local cursor during F4 capture
         scCfg.colorSpaceName = CGColorSpace.sRGB
 
@@ -447,7 +454,7 @@ final class TurboStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
         VTSessionSetProperty(
             vt,
             key: kVTCompressionPropertyKey_ProfileLevel,
-            value: isHEVC ? kVTProfileLevel_HEVC_Main_AutoLevel : kVTProfileLevel_H264_High_AutoLevel
+            value: isHEVC ? kVTProfileLevel_HEVC_Main_AutoLevel : kVTProfileLevel_H264_Baseline_AutoLevel
         )
         VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: avgBits))
         VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_DataRateLimits, value: dataRateLimits as CFArray)
@@ -471,25 +478,52 @@ final class TurboStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
             return
         }
         guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+        let dur = CMSampleBufferGetDuration(sampleBuffer)
+        encodeAndSend(pixelBuffer: pixelBuffer, pts: pts, dur: dur, isFlush: false)
+    }
 
+    private func encodeAndSend(pixelBuffer: CVPixelBuffer, pts: CMTime, dur: CMTime, isFlush: Bool) {
         stateLock.lock()
         let vt = encoder
         let conn = tcpConn
         let ready = tcpReady
-        let inFlight = inFlightFrames
+        let pEnc = pendingEncodes
+        let iSend = inFlightSends
         let isHEVC = (activeCodec == "hevc")
-        let forceIDR = forceKeyFrameFlag
+        let forceIDR = forceKeyFrameFlag && !isFlush
+        let encCap = isFlush ? 1 : maxPendingEncodes
+        let sendCap = isFlush ? 2 : maxInFlightSends
         // Bounded backpressure: skip BEFORE encoding so reference chain stays 100% intact
         // and the TCP send buffer never builds latency!
-        guard ready, inFlight < maxInFlightFrames, let vtSession = vt, let nwConn = conn else {
+        guard ready, pEnc < encCap, iSend < sendCap, let vtSession = vt, let nwConn = conn else {
             stateLock.unlock()
             return
         }
         if forceIDR { forceKeyFrameFlag = false }
+        pendingEncodes += 1
+        if !isFlush {
+            lastPixelBuffer = pixelBuffer
+        }
         stateLock.unlock()
 
-        let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
-        let dur = CMSampleBufferGetDuration(sampleBuffer)
+        if !isFlush {
+            trailingFlushWork?.cancel()
+            let work = DispatchWorkItem { [weak self] in
+                guard let self = self else { return }
+                self.stateLock.lock()
+                let buf = self.lastPixelBuffer
+                let canFlush = self.isRunning && self.tcpReady && self.pendingEncodes == 0 && self.inFlightSends < 2
+                self.stateLock.unlock()
+                if canFlush, let pb = buf {
+                    let nowPts = CMTime(seconds: CFAbsoluteTimeGetCurrent(), preferredTimescale: 90000)
+                    self.encodeAndSend(pixelBuffer: pb, pts: nowPts, dur: .invalid, isFlush: true)
+                }
+            }
+            trailingFlushWork = work
+            captureQueue.asyncAfter(deadline: .now() + 0.010, execute: work)
+        }
+
         let frameProps: CFDictionary? = forceIDR
             ? ([kVTEncodeFrameOptionKey_ForceKeyFrame: kCFBooleanTrue as Any] as CFDictionary)
             : nil
@@ -502,7 +536,11 @@ final class TurboStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
             frameProperties: frameProps,
             infoFlagsOut: nil
         ) { [weak self] status, _, encodedSample in
-            guard status == noErr, let self = self, let sbuf = encodedSample else { return }
+            guard let self = self else { return }
+            self.stateLock.lock()
+            if self.pendingEncodes > 0 { self.pendingEncodes -= 1 }
+            self.stateLock.unlock()
+            guard status == noErr, let sbuf = encodedSample else { return }
             guard let framePacket = AnnexBAccessUnitBuilder.buildFramedAU(sampleBuffer: sbuf, isHEVC: isHEVC) else {
                 return
             }
@@ -511,15 +549,15 @@ final class TurboStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
                 self.stateLock.unlock()
                 return
             }
-            self.inFlightFrames += 1
+            self.inFlightSends += 1
             self.stateLock.unlock()
 
             self.netQueue.async {
                 nwConn.send(content: framePacket, completion: .contentProcessed { [weak self] error in
                     guard let self = self else { return }
                     self.stateLock.lock()
-                    if self.tcpConn === nwConn && self.inFlightFrames > 0 {
-                        self.inFlightFrames -= 1
+                    if self.tcpConn === nwConn && self.inFlightSends > 0 {
+                        self.inFlightSends -= 1
                     }
                     self.stateLock.unlock()
                     if let error = error {
@@ -536,6 +574,8 @@ final class TurboStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     func stop(reason: String = "stopped") {
+        trailingFlushWork?.cancel()
+        trailingFlushWork = nil
         stateLock.lock()
         let wasRunning = isRunning
         let sc = stream
@@ -545,7 +585,9 @@ final class TurboStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
         encoder = nil
         tcpConn = nil
         tcpReady = false
-        inFlightFrames = 0
+        pendingEncodes = 0
+        inFlightSends = 0
+        lastPixelBuffer = nil
         activeDisplayID = nil
         isRunning = false
         stateLock.unlock()

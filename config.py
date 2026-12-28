@@ -100,8 +100,8 @@ LINK_MOUSE_SPEEDS = [
     ("2.0×（快速）", 2.0),
 ]
 TURBO_CODECS = [
-    ("HEVC / H.265（推荐，低带宽高画质）", "hevc"),
-    ("H.264（兼容性最佳）", "h264"),
+    ("H.264（极速零帧缓冲 · ~5ms 解码，推荐）", "h264"),
+    ("HEVC / H.265（硬件省带宽 · 适合 4K）", "hevc"),
 ]
 TURBO_BITRATES = [
     ("8 Mbps（省带宽）", 8),
@@ -198,8 +198,8 @@ _OPTIONS_EN: dict[str, list[tuple[str, object]]] = {
         ("2.0× (Fast)", 2.0),
     ],
     "turbo_codec": [
-        ("HEVC / H.265 (Recommended)", "hevc"),
-        ("H.264 (Best Compatibility)", "h264"),
+        ("H.264 (Zero-Lag ~5ms Decode, Recommended)", "h264"),
+        ("HEVC / H.265 (HW Low Bandwidth, 4K)", "hevc"),
     ],
     "turbo_bitrate_mbps": [
         ("8 Mbps (Low Bandwidth)", 8),
@@ -322,7 +322,7 @@ class Settings:
     link_natural_scroll: bool = True                # 与 Mac 触控板方向一致
     link_require_stream: bool = True                # 仅在投屏画面连接后允许接管键鼠
     lan_share: bool = False                 # 局域网分享 Mac 伴侣下载页
-    turbo_codec: str = "hevc"               # Airseam Turbo 编码：hevc | h264
+    turbo_codec: str = "h264"               # Airseam Turbo 编码：h264(0-lag) | hevc
     turbo_bitrate_mbps: int = 20            # Turbo 目标码率 (Mbps)
     turbo_jitter_ms: int = 12               # GStreamer rtpjitterbuffer 缓冲 (ms)
     turbo_fps: int = 60                     # Turbo 目标帧率：60 | 120
