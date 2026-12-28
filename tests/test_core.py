@@ -1616,6 +1616,8 @@ def test_swift_v400_turbo_streamer_and_ci_frameworks():
     assert "turboSupported" in swift
     assert "screenTrusted" in swift
     assert "CGPreflightScreenCaptureAccess" in swift
+    assert "@main" in swift
+    assert "AirseamCompanionMain" in swift
 
     for rel in (
         ".github/workflows/ci.yml",

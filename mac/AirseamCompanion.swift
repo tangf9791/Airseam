@@ -1171,7 +1171,7 @@ final class AirseamCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
     private func releaseAllInputs() {
         let pt = virtualCursor ?? currentCursorLocation()
         virtualCursor = nil
-        var hadAny = !pressedKeycodes.isEmpty || leftButtonDown || rightButtonDown
+        let hadAny = !pressedKeycodes.isEmpty || leftButtonDown || rightButtonDown
         if leftButtonDown {
             leftButtonDown = false
             if let ev = CGEvent(mouseEventSource: eventSource, mouseType: .leftMouseUp, mouseCursorPosition: pt, mouseButton: .left) {
@@ -1423,8 +1423,13 @@ final class AirseamCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
     }
 }
 
-let app = NSApplication.shared
-app.setActivationPolicy(.accessory)
-let delegate = AirseamCompanionApp()
-app.delegate = delegate
-app.run()
+@main
+struct AirseamCompanionMain {
+    static func main() {
+        let app = NSApplication.shared
+        app.setActivationPolicy(.accessory)
+        let delegate = AirseamCompanionApp()
+        app.delegate = delegate
+        app.run()
+    }
+}
