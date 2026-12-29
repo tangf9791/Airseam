@@ -81,6 +81,9 @@ final class AirseamCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
     private var pressedKeycodes: Set<CGKeyCode> = []
     private var lastChangeCount: Int = NSPasteboard.general.changeCount
     private var lastRemoteClipboard: String = ""
+    private var lastRemoteImageHash: Int = 0
+    private var lastRemoteFileSignature: String = ""
+    private var filePort: Int = 0
 
     private let isZh: Bool = Locale.preferredLanguages.first?.lowercased().hasPrefix("zh") ?? false
     private func t(_ zh: String, _ en: String) -> String { isZh ? zh : en }
@@ -113,7 +116,7 @@ final class AirseamCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
         try? "".write(toFile: logPath, atomically: true, encoding: .utf8)
         loadConfig()
         parseCliArgs()
-        writeLog("launched v4.0.0 lang=\(isZh ? "zh" : "en") host=\(config.host) backup=\(config.backupHost ?? "") port=\(config.port) tokenLen=\(config.token.count)")
+        writeLog("launched v4.1.0 lang=\(isZh ? "zh" : "en") host=\(config.host) backup=\(config.backupHost ?? "") port=\(config.port) tokenLen=\(config.token.count)")
         setupTurboCallbacks()
         setupStatusBar()
         let trusted = promptAccessibilityIfNeeded(prompt: true)
@@ -967,7 +970,10 @@ final class AirseamCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
         lastServerRxAt = CFAbsoluteTimeGetCurrent()
         switch type {
         case "welcome":
-            writeLog("handshake welcome ok")
+            if let fp = (obj["filePort"] as? NSNumber)?.intValue, fp > 0 {
+                filePort = fp
+            }
+            writeLog("handshake welcome ok filePort=\(filePort)")
             isHandshaked = true
             lastErrorText = ""
             updateStatusUI()
@@ -1072,6 +1078,16 @@ final class AirseamCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
         case "clipboard":
             if let text = obj["text"] as? String, !text.isEmpty {
                 applyRemoteClipboard(text)
+            }
+        case "clipboard_image":
+            if let b64 = obj["data"] as? String, !b64.isEmpty,
+               let data = Data(base64Encoded: b64) {
+                applyRemoteClipboardImage(data)
+            }
+        case "file_offer":
+            let port = (obj["port"] as? NSNumber)?.intValue ?? filePort
+            if let files = obj["files"] as? [[String: Any]], !files.isEmpty, port > 0 {
+                handleRemoteFileOffer(port: port, files: files)
             }
         case "release_all":
             releaseAllInputs()
@@ -1395,17 +1411,27 @@ final class AirseamCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
         if modifierKeycodes.contains(code) {
             ev.type = .flagsChanged
         }
-        var flags: CGEventFlags = []
+        // Build exact macOS device-dependent left/right modifier flags so dictation /
+        // push-to-talk apps (Right Option 0x3D -> 0x00000040) match physical hardware.
+        var rawFlags: UInt64 = 0
+        if pressedKeycodes.contains(0x37) { rawFlags |= CGEventFlags.maskCommand.rawValue | 0x00000008 }
+        if pressedKeycodes.contains(0x36) { rawFlags |= CGEventFlags.maskCommand.rawValue | 0x00000010 }
+        if pressedKeycodes.contains(0x3A) { rawFlags |= CGEventFlags.maskAlternate.rawValue | 0x00000020 }
+        if pressedKeycodes.contains(0x3D) { rawFlags |= CGEventFlags.maskAlternate.rawValue | 0x00000040 }
+        if pressedKeycodes.contains(0x3B) { rawFlags |= CGEventFlags.maskControl.rawValue | 0x00000001 }
+        if pressedKeycodes.contains(0x3E) { rawFlags |= CGEventFlags.maskControl.rawValue | 0x00002000 }
+        if pressedKeycodes.contains(0x38) { rawFlags |= CGEventFlags.maskShift.rawValue | 0x00000002 }
+        if pressedKeycodes.contains(0x3C) { rawFlags |= CGEventFlags.maskShift.rawValue | 0x00000004 }
         for m in mods {
             switch m {
-            case "cmd": flags.insert(.maskCommand)
-            case "ctrl": flags.insert(.maskControl)
-            case "alt": flags.insert(.maskAlternate)
-            case "shift": flags.insert(.maskShift)
+            case "cmd": rawFlags |= CGEventFlags.maskCommand.rawValue
+            case "ctrl": rawFlags |= CGEventFlags.maskControl.rawValue
+            case "alt": rawFlags |= CGEventFlags.maskAlternate.rawValue
+            case "shift": rawFlags |= CGEventFlags.maskShift.rawValue
             default: break
             }
         }
-        ev.flags = flags
+        ev.flags = CGEventFlags(rawValue: rawFlags)
         ev.post(tap: .cghidEventTap)
     }
 
@@ -1422,18 +1448,173 @@ final class AirseamCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
         return !Self.concealedPasteboardTypes.isDisjoint(with: Set(types))
     }
 
+    private func uniqueLocalFileURL(in dir: URL, filename: String) -> URL {
+        let baseName = (filename as NSString).lastPathComponent
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: ":", with: "_")
+        let safe = baseName.isEmpty ? "airseam-file" : baseName
+        let fm = FileManager.default
+        var candidate = dir.appendingPathComponent(safe)
+        if !fm.fileExists(atPath: candidate.path) {
+            return candidate
+        }
+        let stem = candidate.deletingPathExtension().lastPathComponent
+        let ext = candidate.pathExtension
+        for idx in 1..<1000 {
+            let name = ext.isEmpty ? "\(stem) (\(idx))" : "\(stem) (\(idx)).\(ext)"
+            candidate = dir.appendingPathComponent(name)
+            if !fm.fileExists(atPath: candidate.path) {
+                return candidate
+            }
+        }
+        return dir.appendingPathComponent("\(UUID().uuidString)-\(safe)")
+    }
+
+    private func handleRemoteFileOffer(port: Int, files: [[String: Any]]) {
+        let host = activeTargetHost.isEmpty ? config.host : activeTargetHost
+        guard !host.isEmpty, host != "127.0.0.1" else { return }
+        let fm = FileManager.default
+        let dir = fm.homeDirectoryForCurrentUser.appendingPathComponent("Downloads/Airseam", isDirectory: true)
+        try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+
+        let group = DispatchGroup()
+        let lock = NSLock()
+        var savedURLs: [URL] = []
+        var savedNames: [String] = []
+        let token = config.token
+
+        for item in files {
+            guard let fid = item["id"] as? String,
+                  let name = item["name"] as? String,
+                  let url = URL(string: "http://\(host):\(port)/file/\(fid)") else {
+                continue
+            }
+            var req = URLRequest(url: url, timeoutInterval: 60)
+            req.setValue(token, forHTTPHeaderField: "X-Airseam-Token")
+            group.enter()
+            let task = URLSession.shared.downloadTask(with: req) { [weak self] tmpURL, resp, err in
+                defer { group.leave() }
+                guard let self = self, err == nil,
+                      let http = resp as? HTTPURLResponse, http.statusCode == 200,
+                      let tmpURL = tmpURL else {
+                    self?.writeLog("file download failed: \(name) err=\(err?.localizedDescription ?? "http")")
+                    return
+                }
+                let dest = self.uniqueLocalFileURL(in: dir, filename: name)
+                do {
+                    try fm.moveItem(at: tmpURL, to: dest)
+                    lock.lock()
+                    savedURLs.append(dest)
+                    savedNames.append(dest.lastPathComponent)
+                    lock.unlock()
+                } catch {
+                    self.writeLog("file move failed: \(error.localizedDescription)")
+                }
+            }
+            task.resume()
+        }
+
+        group.notify(queue: .main) { [weak self] in
+            guard let self = self, !savedURLs.isEmpty else { return }
+            self.lastRemoteFileSignature = savedURLs.map { $0.path }.sorted().joined(separator: "|")
+            let pb = NSPasteboard.general
+            pb.clearContents()
+            pb.writeObjects(savedURLs as [NSURL])
+            self.lastChangeCount = pb.changeCount
+            self.writeLog("received \(savedURLs.count) file(s) -> \(dir.path)")
+            self.sendJSON([
+                "type": "file_received",
+                "names": savedNames,
+                "dir": "~/Downloads/Airseam",
+            ])
+        }
+    }
+
+    private func uploadFilesToWindows(_ urls: [URL]) {
+        guard filePort > 0 else { return }
+        let host = activeTargetHost.isEmpty ? config.host : activeTargetHost
+        guard !host.isEmpty, host != "127.0.0.1" else { return }
+        guard let uploadURL = URL(string: "http://\(host):\(filePort)/upload") else { return }
+        let fm = FileManager.default
+        let token = config.token
+
+        for fileURL in urls {
+            guard fileURL.isFileURL else { continue }
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: fileURL.path, isDirectory: &isDir), !isDir.boolValue else { continue }
+            let attrs = try? fm.attributesOfItem(atPath: fileURL.path)
+            let size = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
+            if size <= 0 || size > 200 * 1024 * 1024 { continue }
+
+            var req = URLRequest(url: uploadURL, timeoutInterval: 120)
+            req.httpMethod = "POST"
+            req.setValue(token, forHTTPHeaderField: "X-Airseam-Token")
+            let encName = fileURL.lastPathComponent.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? fileURL.lastPathComponent
+            req.setValue(encName, forHTTPHeaderField: "X-File-Name")
+            req.setValue(String(size), forHTTPHeaderField: "Content-Length")
+
+            let task = URLSession.shared.uploadTask(with: req, fromFile: fileURL) { [weak self] _, resp, err in
+                if let err = err {
+                    self?.writeLog("file upload failed: \(fileURL.lastPathComponent) err=\(err.localizedDescription)")
+                    return
+                }
+                let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                self?.writeLog("uploaded file to Windows: \(fileURL.lastPathComponent) status=\(code)")
+            }
+            task.resume()
+        }
+    }
+
     private func startClipboardWatcher() {
         pasteboardTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
-            guard let self = self, self.isConnected else { return }
+            guard let self = self, self.isConnected, self.isHandshaked else { return }
             let pb = NSPasteboard.general
             guard pb.changeCount != self.lastChangeCount else { return }
             self.lastChangeCount = pb.changeCount
             if self.isSensitivePasteboard(pb) { return }
+
+            // 1) Local file URLs copied on Mac -> upload to Windows (seamless Cmd+C -> Ctrl+V)
+            if let objs = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
+               !objs.isEmpty {
+                let sig = objs.map { $0.path }.sorted().joined(separator: "|")
+                if sig != self.lastRemoteFileSignature {
+                    self.lastRemoteFileSignature = sig
+                    self.uploadFilesToWindows(objs)
+                }
+                return
+            }
+
+            // 2) Images (screenshots / WeChat images) -> sync PNG bytes to Windows
+            if let png = self.extractPasteboardPNG(pb), png.count <= 12 * 1024 * 1024 {
+                let h = png.hashValue
+                if h != self.lastRemoteImageHash {
+                    self.lastRemoteImageHash = h
+                    self.sendJSON([
+                        "type": "clipboard_image",
+                        "data": png.base64EncodedString(),
+                    ])
+                }
+                return
+            }
+
+            // 3) Plain text
             guard let text = pb.string(forType: .string), !text.isEmpty else { return }
             if text == self.lastRemoteClipboard { return }
             self.lastRemoteClipboard = text
             self.sendJSON(["type": "clipboard", "text": text])
         }
+    }
+
+    private func extractPasteboardPNG(_ pb: NSPasteboard) -> Data? {
+        if let png = pb.data(forType: .png), !png.isEmpty {
+            return png
+        }
+        if let tiff = pb.data(forType: .tiff),
+           let rep = NSBitmapImageRep(data: tiff),
+           let png = rep.representation(using: .png, properties: [:]) {
+            return png
+        }
+        return nil
     }
 
     private func applyRemoteClipboard(_ text: String) {
@@ -1442,6 +1623,15 @@ final class AirseamCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
         pb.clearContents()
         pb.setString(text, forType: .string)
         lastChangeCount = pb.changeCount
+    }
+
+    private func applyRemoteClipboardImage(_ pngData: Data) {
+        lastRemoteImageHash = pngData.hashValue
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setData(pngData, forType: .png)
+        lastChangeCount = pb.changeCount
+        writeLog("clipboard image synced from Windows (\(pngData.count) bytes)")
     }
 }
 

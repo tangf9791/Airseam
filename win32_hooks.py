@@ -71,12 +71,20 @@ VK_F2 = 0x71
 VK_F3 = 0x72
 VK_F4 = 0x73
 VK_F5 = 0x74
+VK_F6 = 0x75
 VK_LSHIFT = 0xA0
 VK_RSHIFT = 0xA1
 VK_LCONTROL = 0xA2
 VK_RCONTROL = 0xA3
 VK_LMENU = 0xA4
 VK_RMENU = 0xA5
+
+_MODIFIER_VKS = frozenset({
+    VK_SHIFT, VK_LSHIFT, VK_RSHIFT,
+    VK_CONTROL, VK_LCONTROL, VK_RCONTROL,
+    VK_MENU, VK_LMENU, VK_RMENU,
+    VK_LWIN, VK_RWIN,
+})
 
 _EnumWindowsProc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
 _enum_callbacks: list = []
@@ -364,7 +372,7 @@ class GlobalHotkeyHook:
 
     def __init__(self, target_hwnd: int, dialog_check=None, settings_callback=None,
                  uxplay_pid_fn=None, restart_callback=None, present_callback=None,
-                 lan_callback=None, toggle_capture_callback=None,
+                 lan_callback=None, files_callback=None, toggle_capture_callback=None,
                  release_capture_callback=None, capture_active_fn=None,
                  key_forward_callback=None, toggle_vk_fn=None, log_fn=None):
         self._target_hwnd = target_hwnd
@@ -374,6 +382,7 @@ class GlobalHotkeyHook:
         self._restart_callback = restart_callback
         self._present_callback = present_callback
         self._lan_callback = lan_callback
+        self._files_callback = files_callback
         self._toggle_capture_callback = toggle_capture_callback
         self._release_capture_callback = release_capture_callback
         self._capture_active_fn = capture_active_fn or (lambda: False)
@@ -396,8 +405,10 @@ class GlobalHotkeyHook:
         mods: list[str] = []
         if self._held_vks & {VK_SHIFT, VK_LSHIFT, VK_RSHIFT}:
             mods.append("shift")
-        if self._held_vks & {VK_CONTROL, VK_LCONTROL, VK_RCONTROL}:
+        if self._held_vks & {VK_CONTROL, VK_LCONTROL}:
             mods.append("ctrl")
+        if VK_RCONTROL in self._held_vks:
+            mods.append("rctrl")
         if self._held_vks & {VK_MENU, VK_LMENU, VK_RMENU}:
             mods.append("alt")
         if self._held_vks & {VK_LWIN, VK_RWIN}:
@@ -456,6 +467,10 @@ class GlobalHotkeyHook:
 
                 if self._capture_active_fn():
                     if is_down:
+                        # Suppress repeated WM_KEYDOWN for held modifiers so macOS push-to-talk
+                        # (e.g. Right Option dictation / Wispr Flow / Typeless) stays clean.
+                        if vk in _MODIFIER_VKS and vk in self._held_vks:
+                            return 1
                         self._held_vks.add(vk)
                         if self._key_forward_callback:
                             self._key_forward_callback(vk, True, self._held_mods())
@@ -480,6 +495,9 @@ class GlobalHotkeyHook:
                     if vk == VK_F3 and self._lan_callback:
                         self._lan_callback()
                         return 1
+                    if vk == VK_F6 and self._files_callback:
+                        self._files_callback()
+                        return 1
                     if vk in (VK_ESCAPE, VK_Q):
                         user32.PostMessageW(self._target_hwnd, WM_CLOSE, 0, 0)
                         return 1
@@ -495,6 +513,11 @@ class GlobalHotkeyHook:
         ok = bool(self._handle)
         self._log_fn(f"global hotkey hook installed: {ok}")
         return ok
+
+    def reinstall(self) -> bool:
+        """Re-insert hook at the head of Windows' LIFO WH_KEYBOARD_LL chain."""
+        self.uninstall()
+        return self.install()
 
     def uninstall(self) -> None:
         if self._handle:
@@ -618,6 +641,11 @@ class GlobalMouseHook:
         ok = bool(self._handle)
         self._log_fn(f"global mouse hook installed: {ok}")
         return ok
+
+    def reinstall(self) -> bool:
+        """Re-insert hook at the head of Windows' LIFO WH_KEYBOARD_LL chain."""
+        self.uninstall()
+        return self.install()
 
     def uninstall(self) -> None:
         if self._handle:

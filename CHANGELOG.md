@@ -1,5 +1,17 @@
 # 更新日志
 
+## v4.1.0
+
+- **修复接管期间右 `Alt` 仍唤醒 PC 语音输入法 & 右 `Ctrl` 映射 Mac 右 `Option` 失效**：
+  - `win32_hooks.py`：`GlobalHotkeyHook` 新增 `reinstall()`（每次进入 `F4` 接管时置顶 Windows LIFO `WH_KEYBOARD_LL` 钩子链，确保先于任何 PC 语音输入法拦截右 `Alt` / 右 `Ctrl`）；过滤长按修饰键时的重复 `WM_KEYDOWN` 连发（修复 macOS 按住说话被反复打断）
+  - `link_protocol.py`：`mac_physical` 预设下右 `Ctrl`（`0xA3`）与菜单键（`0x5D`）映射为 **Mac 右 `Option`（`0x3D`）**（契合 MacBook 无右 Ctrl 的物理键盘布局，直接兼容系统听写 / Wispr Flow / Typeless）
+  - `mac/AirseamCompanion.swift`：`injectKey` 补齐左右修饰键设备位掩码（`NX_DEVICERALTKEYMASK = 0x40`、`0x10`、`0x20`、`0x08` 等），与物理 MacBook 键盘事件完全一致
+- **双向图片剪贴板（截图 / 微信图片）与无痕跨设备传文件**：
+  - 新增 `file_transfer.py` 局域网高速鉴权文件传输服务（默认端口 `24815`，`X-Airseam-Token` 校验，64KB 流式分块，单文件 200MB 上限，自动防路径穿越与重名编号）
+  - **双向截图/图片剪贴板**：Windows 截图或复制图片可直接 `⌘+V` 粘贴到 Mac 微信/文档，Mac 截图亦自动同步回 Windows
+  - **无痕文件复制粘贴**：Windows `Ctrl+C` 文件自动推送至 Mac `~/Downloads/Airseam` 并写入 Mac 剪贴板（直接 `⌘+V` 进微信/Finder）；Mac `⌘+C` 文件自动传回 PC `%USERPROFILE%\Downloads\Airseam` 并写入 PC 剪贴板（直接 `Ctrl+V`）
+  - **拖拽传文件浮窗（`F6`）**：主窗口直接拖入文件，或按 `F6` / 托盘 / 仪表盘打开「📁 传文件到 Mac」置顶拖拽浮窗
+
 ## v4.0.0
 
 - **新增 Airseam Turbo 极速直连通道（Option A，与 AirPlay 双引擎并存）**：突破系统原生 AirPlay 协议的码率上限与发送缓冲限制，直接从 macOS 发送超低延迟硬件编码画面到 Windows：

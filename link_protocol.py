@@ -102,6 +102,7 @@ VK_TO_MAC_KEYCODE: dict[int, int] = {
     0xA5: 0x3D,  # RAlt -> ROption
     0x5B: 0x37,  # LWin -> LCommand
     0x5C: 0x36,  # RWin -> RCommand
+    0x5D: 0x3D,  # Menu/Apps -> ROption
     0x91: 0x6B,  # Scroll Lock -> F14
     0x13: 0x71,  # Pause -> F15
 }
@@ -144,16 +145,18 @@ def map_vk_and_mods(
 ) -> tuple[int | None, list[str]]:
     """Map Windows VK + modifier list to macOS CGKeyCode + CGEventFlags names."""
     if preset == "mac_physical":
-        # Physical Mac bottom row: Ctrl->Control, Win->Option, Alt->Command
+        # Physical Mac bottom row: LCtrl->Control, Win->Option, Alt->Command,
+        # RCtrl/Apps->Right Option (MacBooks have no Right Control; Right Option
+        # is commonly bound to dictation / voice input tools).
         if vk in _ALT_VKS:
             code: int | None = 0x36 if vk == 0xA5 else 0x37  # Command
-        elif vk in _WIN_VKS:
-            code = 0x3D if vk == 0x5C else 0x3A  # Option
+        elif vk in _WIN_VKS or vk in (0xA3, 0x5D):
+            code = 0x3D if vk in (0x5C, 0xA3, 0x5D) else 0x3A  # Option
         elif vk in _CTRL_VKS:
-            code = 0x3E if vk == 0xA3 else 0x3B  # Control
+            code = 0x3B  # LControl
         else:
             code = VK_TO_MAC_KEYCODE.get(vk)
-        mod_map = {"alt": "cmd", "cmd": "alt", "ctrl": "ctrl", "shift": "shift"}
+        mod_map = {"alt": "cmd", "cmd": "alt", "ctrl": "ctrl", "rctrl": "alt", "shift": "shift"}
     elif preset == "win_habit":
         # Windows muscle-memory: Ctrl->Command, Win->Control, Alt->Option
         if vk in _CTRL_VKS:
@@ -164,11 +167,11 @@ def map_vk_and_mods(
             code = 0x3D if vk == 0xA5 else 0x3A  # Option
         else:
             code = VK_TO_MAC_KEYCODE.get(vk)
-        mod_map = {"ctrl": "cmd", "cmd": "ctrl", "alt": "alt", "shift": "shift"}
+        mod_map = {"ctrl": "cmd", "rctrl": "cmd", "cmd": "ctrl", "alt": "alt", "shift": "shift"}
     else:
         # passthrough: Win->Command, Alt->Option, Ctrl->Control
         code = VK_TO_MAC_KEYCODE.get(vk)
-        mod_map = {"ctrl": "ctrl", "alt": "alt", "cmd": "cmd", "shift": "shift"}
+        mod_map = {"ctrl": "ctrl", "rctrl": "ctrl", "alt": "alt", "cmd": "cmd", "shift": "shift"}
 
     mapped_mods: list[str] = []
     for m in mods:

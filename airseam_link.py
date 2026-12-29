@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import math
 import os
 import queue
@@ -25,6 +27,8 @@ class AirseamLinkServer(QObject):
 
     connected_changed = pyqtSignal(bool, str)
     clipboard_received = pyqtSignal(str)
+    clipboard_image_received = pyqtSignal(bytes)
+    file_received_on_mac = pyqtSignal(list, str)
     rtt_updated = pyqtSignal(float)
     ax_trusted_changed = pyqtSignal(bool)
     screen_trusted_changed = pyqtSignal(bool)
@@ -48,6 +52,7 @@ class AirseamLinkServer(QObject):
         self._ping_thread: threading.Thread | None = None
 
         self.port: int = 0
+        self.file_port: int = 0
         self._token: str = ""
         self._peer_label: str = ""
         self._connected: bool = False
@@ -63,6 +68,8 @@ class AirseamLinkServer(QObject):
         self._last_delta_flush: float = 0.0
         self._last_remote_clip: str = ""
         self._last_sent_clip: str = ""
+        self._last_remote_img_sha: str = ""
+        self._last_sent_img_sha: str = ""
         self._dns_proc: subprocess.Popen | None = None
         self._device_name: str = "Airseam"
         self._advertise_mdns: bool = False
@@ -96,10 +103,13 @@ class AirseamLinkServer(QObject):
         return self._peer_airplay_names
 
     def start(self, port: int = DEFAULT_LINK_PORT, token: str = "",
-              device_name: str = "Airseam", advertise_mdns: bool = False) -> tuple[bool, str]:
+              device_name: str = "Airseam", advertise_mdns: bool = False,
+              file_port: int = 0) -> tuple[bool, str]:
         if self._srv_sock is not None:
+            self.file_port = int(file_port) if file_port else self.file_port
             return True, f"port {self.port}"
         self._token = token.strip()
+        self.file_port = int(file_port) if file_port else 0
         self._device_name = (device_name or "Airseam").strip() or "Airseam"
         self._advertise_mdns = advertise_mdns
         self._stop_event.clear()
@@ -323,6 +333,29 @@ class AirseamLinkServer(QObject):
         self._last_sent_clip = text
         self._enqueue({"type": "clipboard", "text": text})
 
+    def send_clipboard_image(self, png_bytes: bytes) -> None:
+        if not self._connected or not png_bytes or len(png_bytes) > 12 * 1024 * 1024:
+            return
+        sha = hashlib.sha256(png_bytes).hexdigest()
+        if sha == self._last_remote_img_sha or sha == self._last_sent_img_sha:
+            return
+        self._last_sent_img_sha = sha
+        self._enqueue({
+            "type": "clipboard_image",
+            "data": base64.b64encode(png_bytes).decode("ascii"),
+            "sha": sha,
+        })
+
+    def send_file_offer(self, port: int, files: list[dict], source: str = "drop") -> None:
+        if not self._connected or not files or port <= 0:
+            return
+        self._enqueue({
+            "type": "file_offer",
+            "port": int(port),
+            "files": files,
+            "source": str(source),
+        })
+
     def send_release_all(self, sync: bool = False) -> None:
         """通知 Mac 立即释放全部已按下键位、修饰键与鼠标按键。"""
         if not self._connected:
@@ -484,7 +517,7 @@ class AirseamLinkServer(QObject):
                 if not chunk:
                     break
                 buf += chunk
-                if len(buf) > 2 * 1024 * 1024:
+                if len(buf) > 24 * 1024 * 1024:
                     break
                 while b"\n" in buf:
                     line, buf = buf.split(b"\n", 1)
@@ -527,10 +560,13 @@ class AirseamLinkServer(QObject):
                         )
                         self._set_connected(True, label)
                         try:
-                            conn.sendall(encode_msg({
+                            welcome_obj = {
                                 "type": "welcome",
                                 "version": PROTOCOL_VERSION,
-                            }))
+                            }
+                            if self.file_port > 0:
+                                welcome_obj["filePort"] = self.file_port
+                            conn.sendall(encode_msg(welcome_obj))
                         except OSError:
                             return
                     elif not authed:
@@ -572,6 +608,25 @@ class AirseamLinkServer(QObject):
                             self._last_remote_clip = text
                             self._last_sent_clip = text
                             self.clipboard_received.emit(text)
+                    elif mtype == "clipboard_image":
+                        b64 = msg.get("data")
+                        if isinstance(b64, str) and b64 and len(b64) <= 18 * 1024 * 1024:
+                            try:
+                                png_bytes = base64.b64decode(b64, validate=True)
+                            except (ValueError, TypeError):
+                                png_bytes = b""
+                            if png_bytes and len(png_bytes) <= 12 * 1024 * 1024:
+                                sha = hashlib.sha256(png_bytes).hexdigest()
+                                self._last_remote_img_sha = sha
+                                self._last_sent_img_sha = sha
+                                self.clipboard_image_received.emit(png_bytes)
+                    elif mtype == "file_received":
+                        raw_names = msg.get("names")
+                        dir_path = str(msg.get("dir") or "")
+                        if isinstance(raw_names, list):
+                            names = [str(x) for x in raw_names if str(x).strip()]
+                            if names:
+                                self.file_received_on_mac.emit(names, dir_path)
                     elif mtype == "pong":
                         ts = msg.get("ts")
                         if isinstance(ts, (int, float)):

@@ -26,16 +26,17 @@ if "--turbo-worker" in sys.argv:
     from turbo_receiver import run_turbo_worker
     sys.exit(run_turbo_worker(sys.argv[1:]))
 
-from PyQt6.QtCore import QProcess, QProcessEnvironment, Qt, QThread, QTimer, pyqtSignal
-from PyQt6.QtGui import QGuiApplication, QIcon, QPixmap
+from PyQt6.QtCore import QBuffer, QIODevice, QMimeData, QProcess, QProcessEnvironment, Qt, QThread, QTimer, QUrl, pyqtSignal
+from PyQt6.QtGui import QGuiApplication, QIcon, QImage, QPixmap
 from PyQt6.QtWidgets import (
     QApplication, QButtonGroup, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
-    QFormLayout, QFrame, QHBoxLayout, QLabel, QMenu, QPushButton, QRadioButton,
-    QSystemTrayIcon, QVBoxLayout, QWidget,
+    QFileDialog, QFormLayout, QFrame, QHBoxLayout, QLabel, QMenu, QPushButton,
+    QRadioButton, QSystemTrayIcon, QVBoxLayout, QWidget,
 )
 
 from airseam_link import AirseamLinkServer
 from config import APP_NAME, Settings, load_settings, localized_options, save_settings, set_autostart
+from file_transfer import DEFAULT_FILE_PORT, FileTransferServer
 from i18n import set_language, tr
 from lanshare import LanShare
 from link_protocol import TOGGLE_KEY_VK, is_concealed_clipboard_formats
@@ -95,7 +96,7 @@ from win32_hooks import (
 )
 from win32_hooks import set_prevent_sleep as _win32_set_prevent_sleep
 
-APP_VERSION = "4.0.0"
+APP_VERSION = "4.1.0"
 LOG_FILE = Path(tempfile.gettempdir()) / "Airseam.log"
 _MAX_LOG_BYTES = 2 * 1024 * 1024
 
@@ -301,6 +302,87 @@ class TurboLaunchDialog(QDialog):
         }
 
 
+# ================= 拖拽传文件浮窗 =================
+class FileDropDialog(QDialog):
+    """置顶多文件拖拽上传窗口（支持直接拖入或选择文件发送到 Mac）。"""
+
+    def __init__(self, on_files, parent=None):
+        super().__init__(
+            parent,
+            Qt.WindowType.Dialog | Qt.WindowType.WindowStaysOnTopHint,
+        )
+        self._on_files = on_files
+        self.setAcceptDrops(True)
+        self.setWindowTitle(tr("Airseam · 发送文件到 Mac", "Airseam · Send Files to Mac"))
+        self.setMinimumSize(380, 220)
+        self.setStyleSheet(
+            "QDialog { background:#11151d; color:#e2e8f0; }"
+            "QLabel { color:#cbd5e1; }"
+            "QFrame#dropZone { background:#0c0f16; border:2px dashed #38bdf8; border-radius:14px; }"
+            "QPushButton { background:#3d5afe; color:#fff; border:none; border-radius:7px;"
+            " padding:7px 16px; font-size:13px; font-weight:600; }"
+            "QPushButton:hover { background:#5668ff; }"
+            "QPushButton#closeBtn { background:#273244; border:1px solid #3b4a63; font-weight:400; }"
+        )
+        root = QVBoxLayout(self)
+        root.setContentsMargins(18, 16, 18, 16)
+        root.setSpacing(12)
+
+        zone = QFrame(self)
+        zone.setObjectName("dropZone")
+        zlay = QVBoxLayout(zone)
+        zlay.setContentsMargins(20, 28, 20, 28)
+        icon = QLabel("📁", zone)
+        icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        icon.setStyleSheet("font-size:32px; background:transparent; border:none;")
+        msg = QLabel(
+            tr(
+                "把文件拖到这里，立即传到 Mac\n并写入 Mac 剪贴板（直接 ⌘+V 进微信 / Finder）",
+                "Drop files here to send to Mac\n& copy to Mac clipboard (⌘+V into WeChat / Finder)",
+            ),
+            zone,
+        )
+        msg.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        msg.setWordWrap(True)
+        msg.setStyleSheet("font-size:13px; color:#cbd5e1; background:transparent; border:none;")
+        zlay.addWidget(icon)
+        zlay.addWidget(msg)
+        root.addWidget(zone, 1)
+
+        row = QHBoxLayout()
+        pick = QPushButton(tr("选择文件…", "Choose Files…"), self)
+        pick.clicked.connect(self._choose_files)
+        close_btn = QPushButton(tr("关闭", "Close"), self)
+        close_btn.setObjectName("closeBtn")
+        close_btn.clicked.connect(self.close)
+        row.addWidget(pick)
+        row.addStretch()
+        row.addWidget(close_btn)
+        root.addLayout(row)
+
+    def _choose_files(self) -> None:
+        paths, _ = QFileDialog.getOpenFileNames(
+            self,
+            tr("选择要发送到 Mac 的文件", "Select Files to Send to Mac"),
+        )
+        if paths:
+            self._on_files(paths)
+            self.accept()
+
+    def dragEnterEvent(self, event) -> None:
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dropEvent(self, event) -> None:
+        paths = [u.toLocalFile() for u in event.mimeData().urls() if u.isLocalFile() and u.toLocalFile()]
+        if paths:
+            self._on_files(paths)
+            event.acceptProposedAction()
+            self.accept()
+
+
 # ================= 快速选择窗口 =================
 class QuickChooser(QDialog):
     """客户端连接时的快速呈现方式选择窗口（可点击、可键盘操作、自动消失）。"""
@@ -433,6 +515,8 @@ class StatusOverlay(QWidget):
 
 # ================= 主窗口 =================
 class ReceiverWindow(QWidget):
+    _file_uploaded_signal = pyqtSignal(str)
+
     def __init__(self, settings: Settings, no_uxplay: bool = False,
                  smoke_seconds: int | None = None, screenshot: str | None = None):
         super().__init__()
@@ -472,6 +556,7 @@ class ReceiverWindow(QWidget):
         self._active_present = "fullscreen"
         self._present_requested = False
         self._lan_requested = False
+        self._files_requested = False
         self._toggle_capture_requested = False
         self._enter_capture_requested = False
         self._release_capture_requested = False
@@ -481,6 +566,7 @@ class ReceiverWindow(QWidget):
         self._capture_anchor = (0, 0)
         self._link_rtt_ms: float | None = None
         self._last_remote_clip = ""
+        self._last_remote_files_sig = ""
         self._toast_text = ""
         self._toast_until = 0.0
         self._chooser = None
@@ -497,9 +583,16 @@ class ReceiverWindow(QWidget):
         self._bonjour_repair_note: str = ""
         self._last_health_sig: str = ""
         self._lan = LanShare()
+        self._file_srv = FileTransferServer(
+            on_uploaded=lambda p: self._file_uploaded_signal.emit(str(p)),
+            log_fn=log,
+        )
+        self._file_uploaded_signal.connect(self._on_file_uploaded_from_mac)
         self._link = AirseamLinkServer(self, log_fn=log)
         self._link.connected_changed.connect(self._on_link_connected_changed)
         self._link.clipboard_received.connect(self._on_remote_clipboard_received)
+        self._link.clipboard_image_received.connect(self._on_remote_clipboard_image)
+        self._link.file_received_on_mac.connect(self._on_file_received_on_mac)
         self._link.rtt_updated.connect(self._on_link_rtt_updated)
         self._link.ax_trusted_changed.connect(self._on_link_ax_trusted_changed)
         self._link.screen_trusted_changed.connect(lambda _t: self._update_turbo_ui())
@@ -519,6 +612,7 @@ class ReceiverWindow(QWidget):
         self._cursor_idle_since = time.monotonic()
 
         self.setWindowTitle(f"{APP_NAME} {APP_VERSION}")
+        self.setAcceptDrops(True)
         self.setStyleSheet(
             "ReceiverWindow { background-color: #090b10; }"
             "QFrame#idleCard { background:#11151d; border:1px solid #242c3d; border-radius:16px; }"
@@ -629,10 +723,17 @@ class ReceiverWindow(QWidget):
         self._turbo_btn.hide()
         self._turbo_btn.clicked.connect(self._toggle_turbo_stream)
 
+        self._files_btn = QPushButton(self._idle_panel)
+        self._files_btn.setObjectName("ghostBtn")
+        self._files_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._files_btn.hide()
+        self._files_btn.clicked.connect(self._open_file_drop_dialog)
+
         actions.addWidget(self._repair_btn)
         actions.addWidget(self._check_btn)
         actions.addWidget(self._settings_btn)
         actions.addStretch()
+        actions.addWidget(self._files_btn)
         actions.addWidget(self._turbo_btn)
         actions.addWidget(self._lan_btn)
         card.addLayout(actions)
@@ -715,6 +816,7 @@ class ReceiverWindow(QWidget):
         self._repair_btn.setText(tr("刷新广播 / 修复", "Refresh & Repair"))
         self._check_btn.setText(tr("立即体检", "Health Check"))
         self._settings_btn.setText(tr("设置 (F1)", "Settings (F1)"))
+        self._files_btn.setText(tr("📁 传文件到 Mac", "📁 Send Files"))
         self._turbo_btn.setText(
             tr("⏹ 停止极速投屏", "⏹ Stop Turbo")
             if self._turbo_active
@@ -1311,17 +1413,23 @@ class ReceiverWindow(QWidget):
 
     def _ensure_link_server(self) -> None:
         if self._no_uxplay or not self._settings.link_enabled:
+            if self._file_srv.running:
+                self._file_srv.stop()
             if self._link.running:
                 self._set_mac_capture(False, "link disabled")
                 self._link.stop()
                 log("airseam link stopped")
             return
+        if not self._file_srv.running:
+            f_ok, f_msg = self._file_srv.start(DEFAULT_FILE_PORT, self._settings.link_token)
+            log(f"file transfer: {f_msg if f_ok else 'failed: ' + f_msg}")
         if not self._link.running:
             ok, msg = self._link.start(
                 self._settings.link_port,
                 self._settings.link_token,
                 device_name=self._settings.device_name,
                 advertise_mdns=True,
+                file_port=self._file_srv.port,
             )
             log(f"airseam link: {msg if ok else 'failed: ' + msg}")
             if ok and getattr(sys, "frozen", False):
@@ -1374,6 +1482,7 @@ class ReceiverWindow(QWidget):
             and self._link.is_connected
             and self._link.peer_turbo_supported
         )
+        self._files_btn.setVisible(not self._shutting_down and self._link.is_connected)
         self._turbo_btn.setText(
             tr("⏹ 停止极速投屏", "⏹ Stop Turbo")
             if self._turbo_active
@@ -1790,6 +1899,48 @@ class ReceiverWindow(QWidget):
         if not self._connected:
             self._refresh_health_ui()
 
+    def _send_files_to_mac(self, paths: list[str], source: str = "drop") -> None:
+        if not self._link.is_connected:
+            self._show_overlay_toast(tr("Mac 伴侣未连接，无法传输文件", "Mac Companion disconnected"), 4.0)
+            return
+        if not self._file_srv.running:
+            self._file_srv.start(DEFAULT_FILE_PORT, self._settings.link_token)
+            self._link.file_port = self._file_srv.port
+        offered = self._file_srv.register_files(paths)
+        if not offered:
+            return
+        self._link.send_file_offer(self._file_srv.port, offered, source=source)
+        names = ", ".join(f["name"] for f in offered[:3])
+        if len(offered) > 3:
+            names += f" (+{len(offered) - 3})"
+        log(f"file transfer: offered {len(offered)} file(s) to Mac ({source}): {names}")
+        self._show_overlay_toast(tr(f"📤 正在发送至 Mac：{names}", f"📤 Sending to Mac: {names}"), 3.5)
+
+    def _open_file_drop_dialog(self) -> None:
+        if self._dialog_open:
+            return
+        self._set_mac_capture(False, "file drop")
+        self._dialog_open = True
+        self._sync_mouse_hook()
+        try:
+            dlg = FileDropDialog(lambda paths: self._send_files_to_mac(paths, source="drop"), self)
+            dlg.exec()
+        finally:
+            self._dialog_open = False
+            self._sync_mouse_hook()
+
+    def dragEnterEvent(self, event) -> None:
+        if event.mimeData().hasUrls() and self._link.is_connected:
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dropEvent(self, event) -> None:
+        paths = [u.toLocalFile() for u in event.mimeData().urls() if u.isLocalFile() and u.toLocalFile()]
+        if paths:
+            self._send_files_to_mac(paths, source="drop")
+            event.acceptProposedAction()
+
     def _on_local_clipboard_changed(self) -> None:
         if not (self._settings.link_enabled and self._settings.link_clipboard and self._link.is_connected):
             return
@@ -1799,8 +1950,35 @@ class ReceiverWindow(QWidget):
         if is_clipboard_concealed():
             return
         md = clip.mimeData()
-        if md is not None and is_concealed_clipboard_formats(md.formats()):
+        if md is None:
             return
+        if is_concealed_clipboard_formats(md.formats()):
+            return
+        # 1) Local files (Ctrl+C -> seamless Cmd+V on Mac)
+        if md.hasUrls():
+            local_paths = [
+                u.toLocalFile() for u in md.urls()
+                if u.isLocalFile() and Path(u.toLocalFile()).is_file()
+            ]
+            if local_paths:
+                sig = "|".join(sorted(local_paths))
+                if sig != self._last_remote_files_sig:
+                    self._last_remote_files_sig = sig
+                    self._send_files_to_mac(local_paths, source="clipboard")
+                return
+        # 2) Images (screenshots / WeChat images -> PNG)
+        if md.hasImage():
+            img = clip.image()
+            if not img.isNull():
+                buf = QBuffer()
+                buf.open(QIODevice.OpenModeFlag.WriteOnly)
+                if img.save(buf, "PNG"):
+                    png_bytes = bytes(buf.data())
+                    if png_bytes and len(png_bytes) <= 12 * 1024 * 1024:
+                        self._link.send_clipboard_image(png_bytes)
+                        log(f"clipboard image sent to Mac ({len(png_bytes)} bytes)")
+                return
+        # 3) Plain text
         text = clip.text()
         if not text or text == self._last_remote_clip:
             return
@@ -1814,6 +1992,51 @@ class ReceiverWindow(QWidget):
         if clip is not None and clip.text() != text:
             clip.setText(text)
             log(f"clipboard synced from Mac ({len(text)} chars)")
+
+    def _on_remote_clipboard_image(self, png_bytes: bytes) -> None:
+        if not (self._settings.link_enabled and self._settings.link_clipboard):
+            return
+        img = QImage.fromData(png_bytes, "PNG")
+        if img.isNull():
+            return
+        clip = QApplication.clipboard()
+        if clip is not None:
+            clip.setImage(img)
+            log(f"clipboard image synced from Mac ({len(png_bytes)} bytes)")
+            self._show_overlay_toast(
+                tr("🖼️ 已同步 Mac 截图到剪贴板", "🖼️ Image synced from Mac clipboard"),
+                3.0,
+            )
+
+    def _on_file_uploaded_from_mac(self, saved_path: str) -> None:
+        p = Path(saved_path)
+        if not p.is_file():
+            return
+        self._last_remote_files_sig = str(p)
+        clip = QApplication.clipboard()
+        if clip is not None and self._settings.link_clipboard:
+            md = QMimeData()
+            md.setUrls([QUrl.fromLocalFile(str(p))])
+            clip.setMimeData(md)
+        self._show_overlay_toast(
+            tr(
+                f"📁 已接收 {p.name}（Downloads\\Airseam）· 按 Ctrl+V 可粘贴",
+                f"📁 Received {p.name} (Downloads\\Airseam) · Press Ctrl+V to paste",
+            ),
+            5.0,
+        )
+
+    def _on_file_received_on_mac(self, names: list, _dir_path: str) -> None:
+        summary = ", ".join(names[:3])
+        if len(names) > 3:
+            summary += f" (+{len(names) - 3})"
+        self._show_overlay_toast(
+            tr(
+                f"📁 已传至 Mac（{summary}）· 在 Mac 按 ⌘+V 可粘贴进微信/Finder",
+                f"📁 Sent to Mac ({summary}) · Press ⌘+V to paste into WeChat / Finder",
+            ),
+            5.0,
+        )
 
     def _show_overlay_toast(self, text: str, duration: float = 4.0) -> None:
         self._toast_text = text
@@ -1874,6 +2097,10 @@ class ReceiverWindow(QWidget):
         log(f"mac capture: {active} ({reason or 'toggle'})")
         if active:
             self._capture_entered_at = time.monotonic()
+            # Re-install WH_KEYBOARD_LL at top of LIFO chain so PC voice-input apps
+            # started after Airseam cannot steal Right Alt / Right Ctrl during capture.
+            if self._hook is not None:
+                self._hook.reinstall()
             hwnd = int(self.winId())
             if hwnd:
                 user32.SetForegroundWindow(hwnd)
@@ -2307,6 +2534,10 @@ class ReceiverWindow(QWidget):
             self._copy_lan_link()
             event.accept()
             return
+        if event.key() == Qt.Key.Key_F6:
+            self._open_file_drop_dialog()
+            event.accept()
+            return
         if event.key() in (Qt.Key.Key_Escape, Qt.Key.Key_Q):
             self.shutdown("pressed ESC/Q")
             event.accept()
@@ -2328,6 +2559,10 @@ class ReceiverWindow(QWidget):
         if self._lan_requested:
             self._lan_requested = False
             self._copy_lan_link()
+            return
+        if self._files_requested:
+            self._files_requested = False
+            self._open_file_drop_dialog()
             return
         if self._present_requested:
             self._present_requested = False
@@ -2605,6 +2840,10 @@ class ReceiverWindow(QWidget):
         menu.addAction(tr("显示方式：全屏拉伸", "Presentation: Fullscreen Stretch"), lambda: self.set_present("fullscreen"))
         menu.addAction(tr("显示方式：等比缩放", "Presentation: Aspect Fit"), lambda: self.set_present("fit"))
         menu.addAction(tr("显示方式：1:1 扩展", "Presentation: Extended 1:1"), lambda: self.set_present("native"))
+        menu.addAction(
+            tr("📁 发送文件 / 拖拽传文件到 Mac (F6)", "📁 Send / Drop Files to Mac (F6)"),
+            self._open_file_drop_dialog,
+        )
         menu.addAction(tr("复制 Mac 客户端下载链接", "Copy Mac Companion Link (F3)"), self._copy_lan_link)
         menu.addSeparator()
         menu.addAction(tr("退出", "Quit"), lambda: self.shutdown("tray quit"))
@@ -2862,6 +3101,7 @@ class ReceiverWindow(QWidget):
         if self._hook:
             self._hook.uninstall()
         self._link.stop()
+        self._file_srv.stop()
         self._lan.stop()
         self._stop_turbo_stream(notify_mac=True)
         self._stop_uxplay()
@@ -2919,6 +3159,7 @@ def main() -> int:
         restart_callback=lambda: setattr(window, "_restart_requested", True),
         present_callback=lambda: setattr(window, "_present_requested", True),
         lan_callback=lambda: setattr(window, "_lan_requested", True),
+        files_callback=lambda: setattr(window, "_files_requested", True),
         toggle_capture_callback=lambda: setattr(window, "_toggle_capture_requested", True),
         release_capture_callback=lambda: setattr(window, "_release_capture_requested", True),
         capture_active_fn=lambda: window._mac_input_active,

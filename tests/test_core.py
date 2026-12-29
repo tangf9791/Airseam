@@ -775,7 +775,7 @@ def test_mac_companion_v300_autodiscovery_and_guards():
     sh = runtime_ops.mac_asset_text("setup-companion.sh")
     assert sh is not None
     assert "NSBonjourServices" in sh
-    assert "4.0.0" in sh
+    assert "4.1.0" in sh
 
 
 def test_runtime_ops_onedir_and_mdns_helpers(tmp_path, monkeypatch):
@@ -791,7 +791,7 @@ def test_runtime_ops_onedir_and_mdns_helpers(tmp_path, monkeypatch):
     monkeypatch.setattr(sys, "frozen", True, raising=False)
     monkeypatch.setattr(sys, "executable", str(app_dir / "Airseam.exe"), raising=False)
     monkeypatch.setattr(sys, "_MEIPASS", str(internal), raising=False)
-    assert runtime_ops.ensure_uxplay_runtime("4.0.0") == ux_exe
+    assert runtime_ops.ensure_uxplay_runtime("4.1.0") == ux_exe
     assert runtime_ops.resolve_uxplay() == ux_exe
 
 
@@ -1018,7 +1018,7 @@ def test_swift_v310_bilingual_and_guards():
     swift = runtime_ops.mac_asset_text("AirseamCompanion.swift")
     assert swift is not None
     assert "Locale.preferredLanguages" in swift
-    assert "launched v4.0.0" in swift
+    assert "launched v4.1.0" in swift
     assert "release_all" in swift
     assert "releaseAllInputs" in swift
     assert "axTrusted" in swift
@@ -1694,6 +1694,190 @@ def test_lanshare_serves_turbo_swift():
     page = lanshare.render_share_page("192.168.10.40", 8123, 24810, "918273", lang="zh")
     assert "Turbo" in page
     assert "录屏权限" in page
+
+
+def test_rctrl_maps_to_roption_and_modifier_repeat_dedup(monkeypatch):
+    import ctypes
+    import win32_hooks
+
+    # mac_physical maps Right Ctrl (0xA3) & Apps/Menu (0x5D) -> Mac Right Option (0x3D)
+    assert link_protocol.map_vk_and_mods(0xA3, ["rctrl"], "mac_physical") == (0x3D, ["alt"])
+    assert link_protocol.map_vk_and_mods(0x5D, [], "mac_physical") == (0x3D, [])
+    # Left Ctrl stays Left Control (0x3B)
+    assert link_protocol.map_vk_and_mods(0xA2, ["ctrl"], "mac_physical") == (0x3B, ["ctrl"])
+    # Right Alt stays Right Command (0x36)
+    assert link_protocol.map_vk_and_mods(0xA5, ["alt"], "mac_physical") == (0x36, ["cmd"])
+
+    class _FakeUser32:
+        def GetForegroundWindow(self):
+            return 100
+
+        def GetAncestor(self, hwnd, _ga):
+            return 100
+
+        def GetWindowThreadProcessId(self, hwnd, pid_ptr):
+            return 1
+
+        def GetAsyncKeyState(self, vk):
+            return 0
+
+        def CallNextHookEx(self, handle, n_code, w_param, l_param):
+            return 0
+
+        def SetWindowsHookExW(self, *_a):
+            return 999
+
+        def UnhookWindowsHookEx(self, *_a):
+            return True
+
+    monkeypatch.setattr(win32_hooks, "user32", _FakeUser32())
+    forwarded: list[tuple[int, bool, list[str]]] = []
+    hk = win32_hooks.GlobalHotkeyHook(
+        100,
+        capture_active_fn=lambda: True,
+        key_forward_callback=lambda vk, down, mods: forwarded.append((vk, down, mods)),
+    )
+    assert hk.reinstall() is True
+    assert hk._handle == 999
+
+    k_rctrl = win32_hooks._KBDLLHOOKSTRUCT(vkCode=0xA3)
+    # First keydown forwards once
+    assert hk._callback(0, win32_hooks.WM_KEYDOWN, ctypes.addressof(k_rctrl)) == 1
+    # Repeated keydowns while held MUST be swallowed without re-forwarding
+    assert hk._callback(0, win32_hooks.WM_KEYDOWN, ctypes.addressof(k_rctrl)) == 1
+    assert hk._callback(0, win32_hooks.WM_KEYDOWN, ctypes.addressof(k_rctrl)) == 1
+    assert hk._callback(0, win32_hooks.WM_KEYUP, ctypes.addressof(k_rctrl)) == 1
+    assert forwarded == [(0xA3, True, ["rctrl"]), (0xA3, False, [])]
+
+
+def test_file_transfer_server_upload_download_and_auth(tmp_path):
+    import urllib.error
+    import urllib.request
+    import file_transfer
+
+    src_file = tmp_path / "hello.txt"
+    src_file.write_bytes(b"airseam-transfer-payload")
+    dl_dir = tmp_path / "downloads"
+    uploaded: list[Path] = []
+    srv = file_transfer.FileTransferServer(download_dir=dl_dir, on_uploaded=lambda p: uploaded.append(p))
+    ok, _ = srv.start(port=0, token="654321")
+    assert ok and srv.port > 0
+    try:
+        offered = srv.register_files([src_file])
+        assert len(offered) == 1
+        fid = offered[0]["id"]
+
+        # Wrong token -> 403
+        bad_req = urllib.request.Request(
+            f"http://127.0.0.1:{srv.port}/file/{fid}",
+            headers={"X-Airseam-Token": "000000"},
+        )
+        with pytest.raises(urllib.error.HTTPError) as exc:
+            urllib.request.urlopen(bad_req, timeout=3)
+        assert exc.value.code == 403
+
+        # Valid download
+        ok_req = urllib.request.Request(
+            f"http://127.0.0.1:{srv.port}/file/{fid}",
+            headers={"X-Airseam-Token": "654321"},
+        )
+        with urllib.request.urlopen(ok_req, timeout=3) as resp:
+            assert resp.read() == b"airseam-transfer-payload"
+
+        # Valid upload with path traversal attempt -> sanitized into dl_dir
+        up_req = urllib.request.Request(
+            f"http://127.0.0.1:{srv.port}/upload",
+            data=b"from-mac-bytes",
+            method="POST",
+            headers={
+                "X-Airseam-Token": "654321",
+                "X-File-Name": "../../evil:name.txt",
+                "Content-Length": str(len(b"from-mac-bytes")),
+            },
+        )
+        with urllib.request.urlopen(up_req, timeout=3) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+        assert body["ok"] is True
+        assert body["name"] == "evil_name.txt"
+        assert (dl_dir / "evil_name.txt").read_bytes() == b"from-mac-bytes"
+        assert uploaded == [dl_dir / "evil_name.txt"]
+    finally:
+        srv.stop()
+
+
+def test_airseam_link_clipboard_image_and_file_offer_roundtrip():
+    import base64
+
+    app = _qapp()
+    srv = airseam_link.AirseamLinkServer()
+    imgs: list[bytes] = []
+    f_acks: list[tuple[list, str]] = []
+    srv.clipboard_image_received.connect(lambda b: imgs.append(b))
+    srv.file_received_on_mac.connect(lambda names, d: f_acks.append((names, d)))
+    ok, _ = srv.start(port=0, token="111222", file_port=24899)
+    assert ok
+
+    cli = socket.create_connection(("127.0.0.1", srv.port), timeout=3.0)
+    try:
+        cli.settimeout(3.0)
+        cli.sendall(link_protocol.encode_msg({
+            "type": "hello", "version": 2, "token": "111222", "deviceName": "Mac",
+        }))
+        f = cli.makefile("rb")
+        welcome = link_protocol.decode_msg(f.readline())
+        assert welcome["type"] == "welcome"
+        assert welcome["filePort"] == 24899
+
+        deadline = time.monotonic() + 2.0
+        while not srv.is_connected and time.monotonic() < deadline:
+            app.processEvents()
+            time.sleep(0.02)
+
+        sample_png = b"\x89PNG\r\n\x1a\nfake"
+        srv.send_clipboard_image(sample_png)
+        srv.send_file_offer(24899, [{"id": "abc", "name": "a.pdf", "size": 10}], source="drop")
+        m_img = link_protocol.decode_msg(f.readline())
+        m_fo = link_protocol.decode_msg(f.readline())
+        assert m_img["type"] == "clipboard_image"
+        assert base64.b64decode(m_img["data"]) == sample_png
+        assert m_fo == {
+            "type": "file_offer",
+            "port": 24899,
+            "files": [{"id": "abc", "name": "a.pdf", "size": 10}],
+            "source": "drop",
+        }
+
+        cli.sendall(link_protocol.encode_msg({
+            "type": "clipboard_image",
+            "data": base64.b64encode(b"\x89PNGmac").decode("ascii"),
+        }))
+        cli.sendall(link_protocol.encode_msg({
+            "type": "file_received",
+            "names": ["a.pdf"],
+            "dir": "~/Downloads/Airseam",
+        }))
+        deadline = time.monotonic() + 2.0
+        while (not imgs or not f_acks) and time.monotonic() < deadline:
+            app.processEvents()
+            time.sleep(0.02)
+        assert imgs == [b"\x89PNGmac"]
+        assert f_acks == [(["a.pdf"], "~/Downloads/Airseam")]
+    finally:
+        cli.close()
+        srv.stop()
+
+
+def test_swift_v410_device_modifier_flags_and_file_clipboard():
+    swift = runtime_ops.mac_asset_text("AirseamCompanion.swift")
+    assert swift is not None
+    assert "0x00000040" in swift  # NX_DEVICERALTKEYMASK (Right Option)
+    assert "0x00000010" in swift  # NX_DEVICERCMDKEYMASK (Right Command)
+    assert "clipboard_image" in swift
+    assert "file_offer" in swift
+    assert "file_received" in swift
+    assert "writeObjects" in swift
+    assert "uploadFilesToWindows" in swift
+
 
 
 
