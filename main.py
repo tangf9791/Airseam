@@ -26,12 +26,12 @@ if "--turbo-worker" in sys.argv:
     from turbo_receiver import run_turbo_worker
     sys.exit(run_turbo_worker(sys.argv[1:]))
 
-from PyQt6.QtCore import QBuffer, QIODevice, QMimeData, QProcess, QProcessEnvironment, Qt, QThread, QTimer, QUrl, pyqtSignal
-from PyQt6.QtGui import QGuiApplication, QIcon, QImage, QPixmap
+from PyQt6.QtCore import QBuffer, QIODevice, QMimeData, QProcess, QProcessEnvironment, QRectF, Qt, QThread, QTimer, QUrl, pyqtSignal
+from PyQt6.QtGui import QColor, QGuiApplication, QIcon, QImage, QPainter, QPen, QPixmap
 from PyQt6.QtWidgets import (
     QApplication, QButtonGroup, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
-    QFileDialog, QFormLayout, QFrame, QHBoxLayout, QLabel, QMenu, QPushButton,
-    QRadioButton, QSystemTrayIcon, QVBoxLayout, QWidget,
+    QFileDialog, QFormLayout, QFrame, QGridLayout, QHBoxLayout, QLabel, QMenu,
+    QPushButton, QRadioButton, QSizePolicy, QSystemTrayIcon, QVBoxLayout, QWidget,
 )
 
 from airseam_link import AirseamLinkServer
@@ -85,18 +85,21 @@ from win32_hooks import (
     WS_EX_TOPMOST,
     GlobalHotkeyHook,
     GlobalMouseHook,
+    allow_drag_drop_uipi,
     embed_sdl_window,
     find_windows_of_pid,
     get_window_class,
     is_clipboard_concealed,
+    is_left_button_down,
     is_window_owned_by_us,
     kernel32,
     shell32,
     user32,
+    window_at_point,
 )
 from win32_hooks import set_prevent_sleep as _win32_set_prevent_sleep
 
-APP_VERSION = "4.1.0"
+APP_VERSION = "4.1.1"
 LOG_FILE = Path(tempfile.gettempdir()) / "Airseam.log"
 _MAX_LOG_BYTES = 2 * 1024 * 1024
 
@@ -513,6 +516,96 @@ class StatusOverlay(QWidget):
         self.move(geo.right() - self.width() - 16, geo.top() + 16)
 
 
+class DropCatcherOverlay(QWidget):
+    """Transparent topmost drop catcher placed over embedded video during external drags."""
+
+    def __init__(self, on_files):
+        super().__init__(
+            None,
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.Tool,
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+        self.setAcceptDrops(True)
+        self._on_files = on_files
+        self._dragging_files = False
+
+    def paintEvent(self, _event) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        if not self._dragging_files:
+            # Non-zero alpha keeps layered window hit-testing active for OLE IDropTarget.
+            p.fillRect(self.rect(), QColor(15, 23, 42, 2))
+            return
+        p.fillRect(self.rect(), QColor(9, 13, 24, 204))
+        card_w = max(280, min(560, self.width() - 80))
+        card_h = max(160, min(230, self.height() - 80))
+        cx = (self.width() - card_w) // 2
+        cy = (self.height() - card_h) // 2
+        rect = QRectF(cx, cy, card_w, card_h)
+        p.setBrush(QColor(17, 24, 39, 240))
+        p.setPen(QPen(QColor("#38bdf8"), 2.5, Qt.PenStyle.DashLine))
+        p.drawRoundedRect(rect, 20, 20)
+
+        p.setPen(QColor("#f8fafc"))
+        title_font = p.font()
+        title_font.setFamily("Microsoft YaHei")
+        title_font.setPointSize(16)
+        title_font.setBold(True)
+        p.setFont(title_font)
+        p.drawText(
+            QRectF(cx + 24, cy + 46, card_w - 48, 48),
+            Qt.AlignmentFlag.AlignCenter,
+            tr("📁 松手即可秒传到 Mac", "📁 Drop files to send to Mac"),
+        )
+
+        p.setPen(QColor("#94a3b8"))
+        sub_font = p.font()
+        sub_font.setPointSize(10)
+        sub_font.setBold(False)
+        p.setFont(sub_font)
+        p.drawText(
+            QRectF(cx + 32, cy + 102, card_w - 64, 72),
+            Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap,
+            tr(
+                "自动保存至 ~/Downloads/Airseam 并写入 Mac 剪贴板\n（直接 ⌘+V 粘贴进微信 / Finder）",
+                "Saved to ~/Downloads/Airseam & Mac clipboard\n(press ⌘+V in WeChat / Finder)",
+            ),
+        )
+
+    def dragEnterEvent(self, event) -> None:
+        md = event.mimeData()
+        if md is not None and md.hasUrls() and any(u.isLocalFile() for u in md.urls()):
+            self._dragging_files = True
+            self.update()
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dragMoveEvent(self, event) -> None:
+        md = event.mimeData()
+        if md is not None and md.hasUrls():
+            event.acceptProposedAction()
+
+    def dragLeaveEvent(self, _event) -> None:
+        self._dragging_files = False
+        self.hide()
+
+    def dropEvent(self, event) -> None:
+        md = event.mimeData()
+        paths = (
+            [u.toLocalFile() for u in md.urls() if u.isLocalFile() and u.toLocalFile()]
+            if md is not None else []
+        )
+        self._dragging_files = False
+        self.hide()
+        if paths:
+            event.acceptProposedAction()
+            self._on_files(paths)
+
+
 # ================= 主窗口 =================
 class ReceiverWindow(QWidget):
     _file_uploaded_signal = pyqtSignal(str)
@@ -613,131 +706,197 @@ class ReceiverWindow(QWidget):
 
         self.setWindowTitle(f"{APP_NAME} {APP_VERSION}")
         self.setAcceptDrops(True)
+        allow_drag_drop_uipi(int(self.winId()))
+        self._external_drag_armed = False
+        self._drop_catcher = DropCatcherOverlay(
+            lambda paths: self._send_files_to_mac(paths, source="drop")
+        )
         self.setStyleSheet(
-            "ReceiverWindow { background-color: #090b10; }"
-            "QFrame#idleCard { background:#11151d; border:1px solid #242c3d; border-radius:16px; }"
-            "QFrame#healthBox { background:#0c0f16; border:1px solid #1d2433; border-radius:10px; }"
-            "QPushButton#primaryBtn { color:#fff; background:#3d5afe; border:none;"
-            " border-radius:8px; padding:8px 14px; font-size:13px; font-weight:600; }"
-            "QPushButton#primaryBtn:hover { background:#5668ff; }"
-            "QPushButton#ghostBtn { color:#cbd5e1; background:#1a2232; border:1px solid #2b354b;"
-            " border-radius:8px; padding:8px 14px; font-size:13px; }"
-            "QPushButton#ghostBtn:hover { background:#232d42; border-color:#3d4d6b; }"
+            "ReceiverWindow { background-color: #080b12; }"
+            "QFrame#idleCard { background:#111724; border:1px solid #233047; border-radius:18px; }"
+            "QFrame#idleCard[dragActive='true'] { border:2px dashed #38bdf8; background:#121c30; }"
+            "QFrame#healthTile { background:#0c111d; border:1px solid #1b2538; border-radius:12px; }"
+            "QFrame#dropHintBar { background:#0b1322; border:1px dashed #243652; border-radius:10px; }"
+            "QPushButton#heroPrimaryBtn {"
+            " color:#ffffff;"
+            " background:qlineargradient(x1:0,y1:0,x2:1,y2:0,stop:0 #3b82f6,stop:1 #4f46e5);"
+            " border:none; border-radius:12px; min-height:46px; padding:0 20px;"
+            " font-family:'Microsoft YaHei'; font-size:14px; font-weight:700; }"
+            "QPushButton#heroPrimaryBtn:hover {"
+            " background:qlineargradient(x1:0,y1:0,x2:1,y2:0,stop:0 #60a5fa,stop:1 #6366f1); }"
+            "QPushButton#heroPrimaryBtn:disabled {"
+            " color:#64748b; background:#1e293b; border:1px solid #293548; }"
+            "QPushButton#heroSecondaryBtn {"
+            " color:#e2e8f0; background:#162033; border:1px solid #2a3e5e;"
+            " border-radius:12px; min-height:46px; padding:0 20px;"
+            " font-family:'Microsoft YaHei'; font-size:14px; font-weight:700; }"
+            "QPushButton#heroSecondaryBtn:hover {"
+            " background:#1e2d47; border-color:#38bdf8; color:#f8fafc; }"
+            "QPushButton#heroSecondaryBtn:disabled {"
+            " color:#475569; background:#111827; border:1px solid #1e293b; }"
+            "QPushButton#ghostBtn {"
+            " color:#cbd5e1; background:#172030; border:1px solid #26344d;"
+            " border-radius:9px; min-height:36px; padding:0 14px;"
+            " font-family:'Microsoft YaHei'; font-size:13px; }"
+            "QPushButton#ghostBtn:hover { background:#202d42; border-color:#3b4f73; color:#f8fafc; }"
+            "QPushButton#ghostBtn:disabled { color:#475569; background:#111827; border-color:#1e293b; }"
         )
         self.setWindowIcon(self._load_app_icon())
 
         self._idle_panel = QFrame(self)
         self._idle_panel.setObjectName("idleCard")
-        self._idle_panel.setMaximumWidth(680)
+        self._idle_panel.setMinimumWidth(760)
+        self._idle_panel.setMaximumWidth(860)
+        self._idle_panel.setProperty("dragActive", False)
         card = QVBoxLayout(self._idle_panel)
-        card.setContentsMargins(26, 22, 26, 22)
+        card.setContentsMargins(28, 24, 28, 22)
         card.setSpacing(14)
 
+        # 1) Brand header
         hdr = QHBoxLayout()
         hdr.setSpacing(14)
         self._icon_label = QLabel(self._idle_panel)
         self._icon_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._icon_label.setFixedSize(56, 56)
         self._icon_label.setStyleSheet("background:transparent;")
-        pm = self._load_app_pixmap(64)
+        pm = self._load_app_pixmap(56)
         if not pm.isNull():
             self._icon_label.setPixmap(pm)
         hdr.addWidget(self._icon_label)
 
         title_col = QVBoxLayout()
-        title_col.setSpacing(3)
-        self._brand_title = QLabel(f"{APP_NAME} {APP_VERSION}", self._idle_panel)
+        title_col.setSpacing(4)
+        title_row = QHBoxLayout()
+        title_row.setSpacing(8)
+        self._brand_title = QLabel(APP_NAME, self._idle_panel)
         self._brand_title.setStyleSheet(
-            "color:#f8fafc; font-size:21px; font-weight:700;"
+            "color:#f8fafc; font-size:22px; font-weight:700;"
             " font-family:'Microsoft YaHei'; background:transparent;"
         )
+        self._version_badge = QLabel(f"v{APP_VERSION}", self._idle_panel)
+        self._version_badge.setStyleSheet(
+            "color:#93c5fd; background:#172554; border:1px solid #1e3a8a;"
+            " border-radius:6px; padding:2px 8px; font-size:11px; font-weight:700;"
+            " font-family:'Microsoft YaHei';"
+        )
+        title_row.addWidget(self._brand_title)
+        title_row.addWidget(self._version_badge, alignment=Qt.AlignmentFlag.AlignVCenter)
+        title_row.addStretch()
         self._device_sub = QLabel(self._idle_panel)
         self._device_sub.setStyleSheet(
             "color:#94a3b8; font-size:13px; font-family:'Microsoft YaHei'; background:transparent;"
         )
-        title_col.addWidget(self._brand_title)
+        title_col.addLayout(title_row)
         title_col.addWidget(self._device_sub)
-        hdr.addLayout(title_col)
-        hdr.addStretch()
+        hdr.addLayout(title_col, stretch=1)
 
         self._overall_pill = QLabel(self._idle_panel)
         self._overall_pill.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        hdr.addWidget(self._overall_pill)
+        self._overall_pill.setMinimumHeight(26)
+        hdr.addWidget(self._overall_pill, alignment=Qt.AlignmentFlag.AlignVCenter)
         card.addLayout(hdr)
 
+        # 2) Status summary line
         self._status = QLabel(self._idle_panel)
         self._status.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         self._status.setWordWrap(True)
         self._status.setStyleSheet(
-            "color:#cbd5e1; font-size:14px; font-family:'Microsoft YaHei';"
+            "color:#cbd5e1; font-size:13.5px; font-family:'Microsoft YaHei';"
             " background:transparent; line-height:1.45;"
         )
         card.addWidget(self._status)
 
-        health_box = QFrame(self._idle_panel)
-        health_box.setObjectName("healthBox")
-        hbox = QVBoxLayout(health_box)
-        hbox.setContentsMargins(14, 12, 14, 12)
-        hbox.setSpacing(8)
-        self._chk_engine_name, self._chk_engine_dot, self._chk_engine_val = self._make_health_row(health_box, hbox)
-        self._chk_bonjour_name, self._chk_bonjour_dot, self._chk_bonjour_val = self._make_health_row(health_box, hbox)
-        self._chk_network_name, self._chk_network_dot, self._chk_network_val = self._make_health_row(health_box, hbox)
-        self._chk_link_name, self._chk_link_dot, self._chk_link_val = self._make_health_row(health_box, hbox)
-        card.addWidget(health_box)
+        # 3) Hero primary action row
+        hero_row = QHBoxLayout()
+        hero_row.setSpacing(12)
+        self._turbo_btn = QPushButton(self._idle_panel)
+        self._turbo_btn.setObjectName("heroPrimaryBtn")
+        self._turbo_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._turbo_btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self._turbo_btn.clicked.connect(self._toggle_turbo_stream)
 
+        self._files_btn = QPushButton(self._idle_panel)
+        self._files_btn.setObjectName("heroSecondaryBtn")
+        self._files_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._files_btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self._files_btn.clicked.connect(self._open_file_drop_dialog)
+
+        hero_row.addWidget(self._turbo_btn, stretch=1)
+        hero_row.addWidget(self._files_btn, stretch=1)
+        card.addLayout(hero_row)
+
+        self._drop_hint_frame = QFrame(self._idle_panel)
+        self._drop_hint_frame.setObjectName("dropHintBar")
+        dh_lay = QHBoxLayout(self._drop_hint_frame)
+        dh_lay.setContentsMargins(14, 8, 14, 8)
+        self._drop_hint_label = QLabel(self._drop_hint_frame)
+        self._drop_hint_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._drop_hint_label.setWordWrap(True)
+        self._drop_hint_label.setStyleSheet(
+            "color:#94a3b8; font-size:12px; font-family:'Microsoft YaHei'; background:transparent;"
+        )
+        dh_lay.addWidget(self._drop_hint_label)
+        card.addWidget(self._drop_hint_frame)
+
+        # 4) 2x2 status tile grid
+        tiles_grid = QGridLayout()
+        tiles_grid.setSpacing(10)
+        tiles_grid.setColumnStretch(0, 1)
+        tiles_grid.setColumnStretch(1, 1)
+        self._chk_engine_name, self._chk_engine_dot, self._chk_engine_val = self._make_health_tile(self._idle_panel, tiles_grid, 0, 0)
+        self._chk_bonjour_name, self._chk_bonjour_dot, self._chk_bonjour_val = self._make_health_tile(self._idle_panel, tiles_grid, 0, 1)
+        self._chk_network_name, self._chk_network_dot, self._chk_network_val = self._make_health_tile(self._idle_panel, tiles_grid, 1, 0)
+        self._chk_link_name, self._chk_link_dot, self._chk_link_val = self._make_health_tile(self._idle_panel, tiles_grid, 1, 1)
+        card.addLayout(tiles_grid)
+
+        # 5) Companion LAN link bar
         self._lan_label = QLabel(self._idle_panel)
         self._lan_label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         self._lan_label.setWordWrap(True)
         self._lan_label.setStyleSheet(
-            "color:#7dd3fc; font-size:13px; font-family:'Microsoft YaHei'; background:transparent;"
+            "background:#0d1a2e; border:1px solid #1d3b5c; border-radius:10px;"
+            " padding:8px 14px; color:#7dd3fc; font-size:12.5px; font-family:'Microsoft YaHei';"
         )
         self._lan_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         self._lan_label.hide()
         card.addWidget(self._lan_label)
 
+        # 6) Compact 4-button utility toolbar
         actions = QHBoxLayout()
         actions.setSpacing(10)
         self._repair_btn = QPushButton(self._idle_panel)
         self._repair_btn.setObjectName("ghostBtn")
         self._repair_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._repair_btn.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
         self._repair_btn.clicked.connect(lambda: self._refresh_bonjour_and_restart("dashboard repair"))
 
         self._check_btn = QPushButton(self._idle_panel)
         self._check_btn.setObjectName("ghostBtn")
         self._check_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._check_btn.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
         self._check_btn.clicked.connect(lambda: self._run_health_check(force=True))
+
+        self._lan_btn = QPushButton(self._idle_panel)
+        self._lan_btn.setObjectName("ghostBtn")
+        self._lan_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._lan_btn.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
+        self._lan_btn.hide()
+        self._lan_btn.clicked.connect(self._copy_lan_link)
 
         self._settings_btn = QPushButton(self._idle_panel)
         self._settings_btn.setObjectName("ghostBtn")
         self._settings_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._settings_btn.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
         self._settings_btn.clicked.connect(self.open_settings)
-
-        self._lan_btn = QPushButton(self._idle_panel)
-        self._lan_btn.setObjectName("primaryBtn")
-        self._lan_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._lan_btn.hide()
-        self._lan_btn.clicked.connect(self._copy_lan_link)
-
-        self._turbo_btn = QPushButton(self._idle_panel)
-        self._turbo_btn.setObjectName("primaryBtn")
-        self._turbo_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._turbo_btn.hide()
-        self._turbo_btn.clicked.connect(self._toggle_turbo_stream)
-
-        self._files_btn = QPushButton(self._idle_panel)
-        self._files_btn.setObjectName("ghostBtn")
-        self._files_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._files_btn.hide()
-        self._files_btn.clicked.connect(self._open_file_drop_dialog)
 
         actions.addWidget(self._repair_btn)
         actions.addWidget(self._check_btn)
-        actions.addWidget(self._settings_btn)
         actions.addStretch()
-        actions.addWidget(self._files_btn)
-        actions.addWidget(self._turbo_btn)
         actions.addWidget(self._lan_btn)
+        actions.addWidget(self._settings_btn)
         card.addLayout(actions)
 
+        # 7) Minimal shortcut footer
         self._shortcut_hint = QLabel(self._idle_panel)
         self._shortcut_hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._shortcut_hint.setWordWrap(True)
@@ -772,7 +931,7 @@ class ReceiverWindow(QWidget):
         self._overlay_timer.timeout.connect(self._update_overlay)
 
         self._cursor_timer = QTimer(self)
-        self._cursor_timer.setInterval(200)
+        self._cursor_timer.setInterval(80)
         self._cursor_timer.timeout.connect(self._tick_cursor)
 
         self._health_timer = QTimer(self)
@@ -780,28 +939,35 @@ class ReceiverWindow(QWidget):
         self._health_timer.timeout.connect(self._on_health_timer)
 
     @staticmethod
-    def _make_health_row(parent: QWidget, box_layout: QVBoxLayout) -> tuple[QLabel, QLabel, QLabel]:
-        row = QHBoxLayout()
-        row.setSpacing(10)
-        dot = QLabel("●", parent)
-        dot.setFixedWidth(14)
+    def _make_health_tile(parent: QWidget, grid: QGridLayout, row: int, col: int) -> tuple[QLabel, QLabel, QLabel]:
+        tile = QFrame(parent)
+        tile.setObjectName("healthTile")
+        tlay = QVBoxLayout(tile)
+        tlay.setContentsMargins(14, 11, 14, 11)
+        tlay.setSpacing(6)
+        top = QHBoxLayout()
+        top.setSpacing(7)
+        dot = QLabel("●", tile)
+        dot.setFixedWidth(12)
         dot.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        dot.setStyleSheet("color:#64748b; font-size:12px; background:transparent;")
-        name = QLabel(parent)
-        name.setFixedWidth(128)
+        dot.setStyleSheet("color:#64748b; font-size:11px; background:transparent;")
+        name = QLabel(tile)
         name.setStyleSheet(
-            "color:#94a3b8; font-size:12.5px; font-weight:600;"
+            "color:#94a3b8; font-size:12px; font-weight:700;"
             " font-family:'Microsoft YaHei'; background:transparent;"
         )
-        val = QLabel(parent)
+        top.addWidget(dot)
+        top.addWidget(name)
+        top.addStretch()
+        val = QLabel(tile)
         val.setWordWrap(True)
+        val.setMinimumHeight(20)
         val.setStyleSheet(
-            "color:#cbd5e1; font-size:12.5px; font-family:'Microsoft YaHei'; background:transparent;"
+            "color:#e2e8f0; font-size:12.5px; font-family:'Microsoft YaHei'; background:transparent;"
         )
-        row.addWidget(dot)
-        row.addWidget(name)
-        row.addWidget(val, stretch=1)
-        box_layout.addLayout(row)
+        tlay.addLayout(top)
+        tlay.addWidget(val)
+        grid.addWidget(tile, row, col)
         return name, dot, val
 
     def _apply_dashboard_labels(self) -> None:
@@ -813,33 +979,37 @@ class ReceiverWindow(QWidget):
         self._chk_bonjour_name.setText(tr("Bonjour 广播", "Discovery"))
         self._chk_network_name.setText(tr("网络与防火墙", "Network"))
         self._chk_link_name.setText(tr("Mac 伴侣", "Mac Companion"))
-        self._repair_btn.setText(tr("刷新广播 / 修复", "Refresh & Repair"))
+        self._repair_btn.setText(tr("刷新广播 / 修复", "Refresh && Repair"))
         self._check_btn.setText(tr("立即体检", "Health Check"))
-        self._settings_btn.setText(tr("设置 (F1)", "Settings (F1)"))
-        self._files_btn.setText(tr("📁 传文件到 Mac", "📁 Send Files"))
+        self._settings_btn.setText(tr("⚙ 设置 (F1)", "⚙ Settings (F1)"))
+        self._files_btn.setText(tr("📁 传文件到 Mac (F6)", "📁 Send Files (F6)"))
         self._turbo_btn.setText(
             tr("⏹ 停止极速投屏", "⏹ Stop Turbo")
             if self._turbo_active
             else tr("⚡ 极速投屏 (Turbo)", "⚡ Turbo Stream")
         )
-        self._lan_btn.setText(tr("复制伴侣链接 (F3)", "Copy Companion Link (F3)"))
+        self._drop_hint_label.setText(tr(
+            "💡 直接把文件拖到此窗口（全屏投屏时也支持）即可秒传 Mac · 或 Ctrl+C 复制文件/图片后 ⌘+V",
+            "💡 Drag files here (even over fullscreen video) to send to Mac · or Ctrl+C → ⌘+V",
+        ))
+        self._lan_btn.setText(tr("复制伴侣链接 (F3)", "Copy Link (F3)"))
         self._shortcut_hint.setText(tr(
-            f"F1 设置 · F2 画面比例 · {self._settings.link_toggle_key} 控 Mac · F5 重启投屏 · ESC / Q 退出",
-            f"F1 Settings · F2 Fit · {self._settings.link_toggle_key} Control Mac · F5 Restart · ESC / Q Quit",
+            f"F1 设置 · F2 画面比例 · {self._settings.link_toggle_key} 控 Mac · F5 重启 · F6 传文件 · ESC / Q 退出",
+            f"F1 Settings · F2 Fit · {self._settings.link_toggle_key} Control Mac · F5 Restart · F6 Files · ESC / Q Quit",
         ))
         self._refresh_health_ui()
 
     @staticmethod
     def _set_row_state(dot: QLabel, val: QLabel, state: str, text: str) -> None:
         colors = {
-            "ok": ("#34d399", "#cbd5e1"),
+            "ok": ("#34d399", "#e2e8f0"),
             "starting": ("#60a5fa", "#93c5fd"),
             "warn": ("#fbbf24", "#fde68a"),
             "error": ("#f87171", "#fca5a5"),
             "idle": ("#64748b", "#94a3b8"),
         }
         dot_c, txt_c = colors.get(state, colors["idle"])
-        dot.setStyleSheet(f"color:{dot_c}; font-size:12px; background:transparent;")
+        dot.setStyleSheet(f"color:{dot_c}; font-size:11px; background:transparent;")
         val.setStyleSheet(
             f"color:{txt_c}; font-size:12.5px; font-family:'Microsoft YaHei'; background:transparent;"
         )
@@ -1214,7 +1384,7 @@ class ReceiverWindow(QWidget):
             self._repairing = False
             self._sync_mouse_hook()
             self._repair_btn.setEnabled(True)
-            self._repair_btn.setText(tr("刷新广播 / 修复", "Refresh & Repair"))
+            self._repair_btn.setText(tr("刷新广播 / 修复", "Refresh && Repair"))
             if self._shutting_down:
                 return
             info = res if isinstance(res, dict) else {"ok": bool(res), "state": "UNKNOWN", "exit_code": 0}
@@ -1477,18 +1647,35 @@ class ReceiverWindow(QWidget):
 
     # ---------- Airseam Turbo (Option A: Direct RTP/UDP) ----------
     def _update_turbo_ui(self) -> None:
-        can_show = (
-            not self._shutting_down
-            and self._link.is_connected
-            and self._link.peer_turbo_supported
+        connected = not self._shutting_down and self._link.is_connected
+        can_turbo = connected and (self._link.peer_turbo_supported or self._turbo_active)
+        self._files_btn.setEnabled(connected)
+        self._files_btn.setToolTip(
+            ""
+            if connected
+            else tr("请先连接 Mac 伴侣以启用文件传输", "Connect Mac Companion to send files")
         )
-        self._files_btn.setVisible(not self._shutting_down and self._link.is_connected)
         self._turbo_btn.setText(
             tr("⏹ 停止极速投屏", "⏹ Stop Turbo")
             if self._turbo_active
             else tr("⚡ 极速投屏 (Turbo)", "⚡ Turbo Stream")
         )
-        self._turbo_btn.setVisible(can_show)
+        self._turbo_btn.setEnabled(can_turbo)
+        if not connected:
+            self._turbo_btn.setToolTip(
+                tr("请先连接 Mac 伴侣以启用极速投屏", "Connect Mac Companion to start Turbo")
+            )
+        elif not self._link.peer_turbo_supported and not self._turbo_active:
+            self._turbo_btn.setToolTip(
+                tr(
+                    "当前 Mac 伴侣版本不支持 Turbo · 请升级至 v4.0+",
+                    "Update Mac Companion to v4.0+ to enable Turbo",
+                )
+            )
+        else:
+            self._turbo_btn.setToolTip("")
+        self._turbo_btn.setVisible(True)
+        self._files_btn.setVisible(True)
 
     def _pick_free_turbo_port(self) -> int:
         base = max(1024, int(self._settings.turbo_port or 24820))
@@ -1534,10 +1721,6 @@ class ReceiverWindow(QWidget):
         self._turbo_embed_timer.stop()
         log(f"turbo video window embedded: hwnd={target:#x} class={get_window_class(target)} stream={self._stream_size}")
         self._idle_panel.hide()
-        self._icon_label.hide()
-        self._status.hide()
-        self._lan_label.hide()
-        self._lan_btn.hide()
         self._apply_video_layout()
 
     def _turbo_target_size(self) -> tuple[int, int]:
@@ -1929,17 +2112,51 @@ class ReceiverWindow(QWidget):
             self._dialog_open = False
             self._sync_mouse_hook()
 
+    def _set_idle_drag_highlight(self, active: bool) -> None:
+        if bool(self._idle_panel.property("dragActive")) == bool(active):
+            return
+        self._idle_panel.setProperty("dragActive", bool(active))
+        st = self._idle_panel.style()
+        if st is not None:
+            st.unpolish(self._idle_panel)
+            st.polish(self._idle_panel)
+        self._idle_panel.update()
+
     def dragEnterEvent(self, event) -> None:
-        if event.mimeData().hasUrls() and self._link.is_connected:
+        md = event.mimeData()
+        if md is not None and md.hasUrls():
+            self._set_idle_drag_highlight(True)
             event.acceptProposedAction()
         else:
             event.ignore()
 
-    def dropEvent(self, event) -> None:
-        paths = [u.toLocalFile() for u in event.mimeData().urls() if u.isLocalFile() and u.toLocalFile()]
-        if paths:
-            self._send_files_to_mac(paths, source="drop")
+    def dragMoveEvent(self, event) -> None:
+        md = event.mimeData()
+        if md is not None and md.hasUrls():
             event.acceptProposedAction()
+
+    def dragLeaveEvent(self, _event) -> None:
+        self._set_idle_drag_highlight(False)
+
+    def dropEvent(self, event) -> None:
+        self._set_idle_drag_highlight(False)
+        md = event.mimeData()
+        paths = (
+            [u.toLocalFile() for u in md.urls() if u.isLocalFile() and u.toLocalFile()]
+            if md is not None else []
+        )
+        if not paths:
+            return
+        files = [p for p in paths if Path(p).is_file()]
+        if not files:
+            self._show_overlay_toast(
+                tr("暂仅支持拖拽文件（不支持文件夹）", "Please drop files (folders not yet supported)"),
+                3.5,
+            )
+            event.acceptProposedAction()
+            return
+        self._send_files_to_mac(files, source="drop")
+        event.acceptProposedAction()
 
     def _on_local_clipboard_changed(self) -> None:
         if not (self._settings.link_enabled and self._settings.link_clipboard and self._link.is_connected):
@@ -2093,6 +2310,10 @@ class ReceiverWindow(QWidget):
         if self._mac_input_active == active:
             return
         self._mac_input_active = active
+        if active:
+            self._external_drag_armed = False
+            self._drop_catcher._dragging_files = False
+            self._drop_catcher.hide()
         self._sync_mouse_hook()
         log(f"mac capture: {active} ({reason or 'toggle'})")
         if active:
@@ -2503,10 +2724,6 @@ class ReceiverWindow(QWidget):
             log(f"uxplay video window embedded: hwnd={target:#x} "
                 f"class={get_window_class(target)} "
                 f"stream={self._stream_size} present={self._active_present}")
-            self._icon_label.hide()
-            self._status.hide()
-            self._lan_label.hide()
-            self._lan_btn.hide()
             self._idle_panel.hide()
             self._apply_video_layout()
         else:
@@ -2600,14 +2817,15 @@ class ReceiverWindow(QWidget):
         self._plist_buf = ""
         self._child_hwnd = 0
         self._set_mac_capture(False, "stream disconnected")
+        self._drop_catcher._dragging_files = False
+        self._drop_catcher.hide()
         self._sync_mouse_hook()
         if self._chooser is not None:
             self._chooser.hide()
         self._restore_idle_status()
-        self._icon_label.show()
-        self._status.show()
         self._idle_panel.show()
         self._update_lan_ui()
+        self._update_turbo_ui()
         self._refresh_health_ui()
         self._update_overlay()
 
@@ -3029,9 +3247,49 @@ class ReceiverWindow(QWidget):
                                 0, 0, 0, 0,
                                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
 
+    def _sync_drop_catcher(self) -> None:
+        """Show transparent OLE drop catcher over embedded video during external file drags."""
+        if (self._shutting_down or not self.isVisible()
+                or self._mac_input_active or self._dialog_open):
+            self._external_drag_armed = False
+            if self._drop_catcher.isVisible():
+                self._drop_catcher._dragging_files = False
+                self._drop_catcher.hide()
+            return
+        video_embedded = bool(
+            (self._turbo_hwnd and user32.IsWindow(self._turbo_hwnd))
+            or (self._child_hwnd and user32.IsWindow(self._child_hwnd))
+        )
+        if not is_left_button_down():
+            self._external_drag_armed = False
+            if self._drop_catcher.isVisible():
+                self._drop_catcher._dragging_files = False
+                self._drop_catcher.hide()
+            return
+        pt = wintypes.POINT()
+        if not user32.GetCursorPos(ctypes.byref(pt)):
+            return
+        under = window_at_point(pt.x, pt.y)
+        main_hwnd = int(self.winId())
+        video_pid = self._active_video_pid()
+        catcher_hwnd = int(self._drop_catcher.winId()) if self._drop_catcher.isVisible() else 0
+        over_us = (under != 0 and under == catcher_hwnd) or is_window_owned_by_us(under, main_hwnd, video_pid)
+        fg_ours = is_window_owned_by_us(user32.GetForegroundWindow(), main_hwnd, video_pid)
+        if not over_us:
+            self._external_drag_armed = True
+            if self._drop_catcher.isVisible() and not self._drop_catcher._dragging_files:
+                self._drop_catcher.hide()
+            return
+        if video_embedded and (self._external_drag_armed or not fg_ours):
+            self._drop_catcher.setGeometry(self.geometry())
+            if not self._drop_catcher.isVisible():
+                self._drop_catcher.show()
+                self._drop_catcher.raise_()
+
     def _tick_cursor(self) -> None:
         """全屏 + 前台是本程序时，闲置 2 秒自动隐藏鼠标指针。"""
         self._sync_topmost()
+        self._sync_drop_catcher()
         hwnd = int(self.winId())
         ours = is_window_owned_by_us(user32.GetForegroundWindow(), hwnd, self._active_video_pid())
         active = (self._settings.hide_cursor
@@ -3090,6 +3348,8 @@ class ReceiverWindow(QWidget):
             user32.SetCursor(_ARROW_CURSOR)
             self._cursor_hidden = False
         _CURSOR_HIDER.force_restore()
+        self._drop_catcher._dragging_files = False
+        self._drop_catcher.hide()
         self._overlay.hide()
         if self._chooser is not None:
             self._chooser.hide()

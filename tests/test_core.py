@@ -775,7 +775,7 @@ def test_mac_companion_v300_autodiscovery_and_guards():
     sh = runtime_ops.mac_asset_text("setup-companion.sh")
     assert sh is not None
     assert "NSBonjourServices" in sh
-    assert "4.1.0" in sh
+    assert "4.1.1" in sh
 
 
 def test_runtime_ops_onedir_and_mdns_helpers(tmp_path, monkeypatch):
@@ -791,7 +791,7 @@ def test_runtime_ops_onedir_and_mdns_helpers(tmp_path, monkeypatch):
     monkeypatch.setattr(sys, "frozen", True, raising=False)
     monkeypatch.setattr(sys, "executable", str(app_dir / "Airseam.exe"), raising=False)
     monkeypatch.setattr(sys, "_MEIPASS", str(internal), raising=False)
-    assert runtime_ops.ensure_uxplay_runtime("4.1.0") == ux_exe
+    assert runtime_ops.ensure_uxplay_runtime("4.1.1") == ux_exe
     assert runtime_ops.resolve_uxplay() == ux_exe
 
 
@@ -1018,7 +1018,7 @@ def test_swift_v310_bilingual_and_guards():
     swift = runtime_ops.mac_asset_text("AirseamCompanion.swift")
     assert swift is not None
     assert "Locale.preferredLanguages" in swift
-    assert "launched v4.1.0" in swift
+    assert "launched v4.1.1" in swift
     assert "release_all" in swift
     assert "releaseAllInputs" in swift
     assert "axTrusted" in swift
@@ -1877,6 +1877,62 @@ def test_swift_v410_device_modifier_flags_and_file_clipboard():
     assert "file_received" in swift
     assert "writeObjects" in swift
     assert "uploadFilesToWindows" in swift
+
+
+def test_drop_catcher_overlay_and_dashboard_no_clipping(tmp_path):
+    from PyQt6.QtCore import QMimeData, QPointF, Qt, QUrl
+    from PyQt6.QtGui import QDropEvent
+
+    app = _qapp()
+    sample = tmp_path / "demo.png"
+    sample.write_bytes(b"png")
+
+    received: list[list[str]] = []
+    ov = airseam_main.DropCatcherOverlay(lambda paths: received.append(paths))
+    try:
+        assert ov.acceptDrops() is True
+        ov.resize(800, 600)
+        ov.show()
+        ov._dragging_files = True
+        md = QMimeData()
+        md.setUrls([QUrl.fromLocalFile(str(sample))])
+        evt = QDropEvent(
+            QPointF(100, 100),
+            Qt.DropAction.CopyAction,
+            md,
+            Qt.MouseButton.LeftButton,
+            Qt.KeyboardModifier.NoModifier,
+        )
+        ov.dropEvent(evt)
+        assert len(received) == 1 and [Path(p) for p in received[0]] == [sample]
+        assert ov._dragging_files is False
+        assert ov.isVisible() is False
+    finally:
+        ov.close()
+
+    w = airseam_main.ReceiverWindow(config.Settings(), no_uxplay=True)
+    try:
+        w.resize(1280, 800)
+        w.show()
+        for lang in ("zh", "en"):
+            i18n.set_language(lang)
+            w._apply_dashboard_labels()
+            app.processEvents()
+            assert w._idle_panel.width() >= 720
+            for btn in (
+                w._turbo_btn,
+                w._files_btn,
+                w._repair_btn,
+                w._check_btn,
+                w._lan_btn,
+                w._settings_btn,
+            ):
+                if btn.isVisible():
+                    assert btn.width() >= btn.sizeHint().width() - 2, (
+                        f"[{lang}] clipped button {btn.text()!r}: w={btn.width()} < hint={btn.sizeHint().width()}"
+                    )
+    finally:
+        w.shutdown("test")
 
 
 

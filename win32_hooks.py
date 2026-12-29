@@ -31,6 +31,10 @@ WS_EX_TOPMOST = 0x00000008
 HWND_TOPMOST = -1
 HWND_NOTOPMOST = -2
 WM_CLOSE = 0x0010
+WM_DROPFILES = 0x0233
+WM_COPYDATA = 0x004A
+WM_COPYGLOBALDATA = 0x0049
+MSGFLT_ALLOW = 1
 GA_ROOT = 2
 
 WM_POWERBROADCAST = 0x0218
@@ -161,6 +165,13 @@ user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, w
 user32.PostMessageW.restype = wintypes.BOOL
 user32.GetForegroundWindow.argtypes = []
 user32.GetForegroundWindow.restype = wintypes.HWND
+user32.WindowFromPoint.argtypes = [wintypes.POINT]
+user32.WindowFromPoint.restype = wintypes.HWND
+if hasattr(user32, "ChangeWindowMessageFilterEx"):
+    user32.ChangeWindowMessageFilterEx.argtypes = [
+        wintypes.HWND, wintypes.UINT, wintypes.DWORD, ctypes.c_void_p,
+    ]
+    user32.ChangeWindowMessageFilterEx.restype = wintypes.BOOL
 shell32.ShellExecuteW.argtypes = [
     wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR,
     wintypes.LPCWSTR, wintypes.LPCWSTR, ctypes.c_int,
@@ -347,6 +358,34 @@ def embed_sdl_window(child_hwnd: int, parent_hwnd: int) -> None:
     user32.SetWindowPos(child_hwnd, 0, 0, 0, rect.right, rect.bottom,
                         SWP_NOZORDER | SWP_NOACTIVATE)
     user32.ShowWindow(child_hwnd, 5)
+
+
+def window_at_point(x: int, y: int) -> int:
+    """Return the HWND at physical screen coordinates (x, y), or 0."""
+    try:
+        hwnd = user32.WindowFromPoint(wintypes.POINT(int(x), int(y)))
+        return int(hwnd or 0)
+    except OSError:
+        return 0
+
+
+def is_left_button_down() -> bool:
+    """Return True if the physical left mouse button is currently pressed."""
+    try:
+        return bool(user32.GetAsyncKeyState(0x01) & 0x8000)
+    except OSError:
+        return False
+
+
+def allow_drag_drop_uipi(hwnd: int) -> None:
+    """Allow drag-and-drop messages through UIPI when running elevated."""
+    if not hwnd or not hasattr(user32, "ChangeWindowMessageFilterEx"):
+        return
+    for msg in (WM_DROPFILES, WM_COPYDATA, WM_COPYGLOBALDATA):
+        try:
+            user32.ChangeWindowMessageFilterEx(hwnd, msg, MSGFLT_ALLOW, None)
+        except OSError:
+            pass
 
 
 def is_window_owned_by_us(fg_hwnd: int, main_hwnd: int, uxplay_pid: int = 0) -> bool:
